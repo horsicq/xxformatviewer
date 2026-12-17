@@ -3,20 +3,29 @@
  * is a lazy xxwidgets tree source over the document's nodes (tree id = node
  * id + 1). The right side shows the selected page: a table (recreated when
  * the column titles change, xxwidgets tables have fixed columns), the
- * DataStructs structure table, a code view (text, disassembly, hex dumps in
- * the terminal) or the hex browser (created for hex pages; it needs at least
- * 96x20 cells). Actions run from a pending queue after the event callback
+ * DataStructs structure table, a code view (text, hex dumps and disassembly
+ * in a narrow terminal) or one of the xxwidgets components: the hex browser
+ * (hex pages), the disassembly browser (disassembly pages), the memory map
+ * view and the entropy view. Components are created for their page and
+ * destroyed when another page is shown; they need at least 96x20 cells, a
+ * smaller right side falls back to the code view or a table. Actions run from a pending queue after the event callback
  * returns, because widgets cannot be destroyed inside a callback. */
 #include "xxformatviewer/xxfv_shell.h"
 #include "xxformatviewer/xxfv_console.h"
 
 #include <xxwidgets/xxwidgets_codeview.h>
 #include <xxwidgets/xxwidgets_data_struct_table.h>
+#include <xxwidgets/xxwidgets_disasm.h>
+#include <xxwidgets/xxwidgets_entropy.h>
 #include <xxwidgets/xxwidgets_forms.h>
 #include <xxwidgets/xxwidgets_hexview_browser.h>
+#include <xxwidgets/xxwidgets_memory_map.h>
 #include <xxwidgets/xxwidgets_recent_files.h>
 
+#include <xxfclib/formats/xx_memory_map.h>
+
 #include <ctype.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,6 +48,9 @@
 #define UI_HEX_MIN_HEIGHT 20
 #define UI_HEX_TEXT_LIMIT 65536
 #define UI_DISASM_LIMIT 2000
+#define UI_DISASM_PAGE 256 /* instructions per disassembly browser page */
+#define UI_ENTROPY_SAMPLES 256
+#define UI_ENTROPY_REGIONS 1024
 #define UI_RECENT_LIMIT 16
 #define UI_FIND_PAGES 5000
 
@@ -61,7 +73,17 @@ enum {
     ACT_ROW
 };
 
-typedef enum shown_kind { SHOW_NONE = 0, SHOW_TABLE, SHOW_STRUCT, SHOW_CODE, SHOW_HEX } shown_kind;
+typedef enum shown_kind { SHOW_NONE = 0, SHOW_TABLE, SHOW_STRUCT, SHOW_CODE, SHOW_HEX, SHOW_DISASM, SHOW_MEMORY_MAP, SHOW_ENTROPY, SHOW_COUNT } shown_kind;
+
+/* The disassembly browser's loader state: one page of instructions; the
+ * records point into `list` until the next load. */
+typedef struct ui_disasm_state {
+    xxfv_document *document;
+    xxfv_instruction *list;
+    xxwidgets_disasm_record records[UI_DISASM_PAGE];
+    const char *modes[16];
+    char db_bytes[4], db_text[16];
+} ui_disasm_state;
 
 typedef struct ui_state {
     const xxfv_app *info;
@@ -71,6 +93,10 @@ typedef struct ui_state {
     xxwidgets_widget *go_hex, *go_disasm, *page, *save, *copy, *find, *find_next;
     xxwidgets_widget *table, *struct_table, *code;
     xxwidgets_hexview_browser *hex;
+    xxwidgets_disasm_browser *disasm;
+    xxwidgets_memory_map *memory_map;
+    xxwidgets_entropy *entropy;
+    ui_disasm_state disasm_state;
     char **table_titles;
     size_t table_columns;
     xxwidgets_recent_files *recent;
@@ -278,9 +304,40 @@ static void destroy_hex(ui_state *ui)
     ui->hex = NULL;
 }
 
+static void destroy_disasm(ui_state *ui)
+{
+    if (ui->disasm) (void)xxwidgets_disasm_browser_destroy(ui->disasm);
+    ui->disasm = NULL;
+    free(ui->disasm_state.list);
+    ui->disasm_state.list = NULL;
+}
+
+static void destroy_memory_map(ui_state *ui)
+{
+    if (ui->memory_map) (void)xxwidgets_memory_map_destroy(ui->memory_map);
+    ui->memory_map = NULL;
+}
+
+static void destroy_entropy(ui_state *ui)
+{
+    if (ui->entropy) (void)xxwidgets_entropy_destroy(ui->entropy);
+    ui->entropy = NULL;
+}
+
+static void destroy_components(ui_state *ui)
+{
+    destroy_hex(ui);
+    destroy_disasm(ui);
+    destroy_memory_map(ui);
+    destroy_entropy(ui);
+}
+
 static void show_only(ui_state *ui, shown_kind kind)
 {
     if (kind != SHOW_HEX) destroy_hex(ui);
+    if (kind != SHOW_DISASM) destroy_disasm(ui);
+    if (kind != SHOW_MEMORY_MAP) destroy_memory_map(ui);
+    if (kind != SHOW_ENTROPY) destroy_entropy(ui);
     if (ui->table) (void)xxwidgets_widget_set_visible(ui->table, kind == SHOW_TABLE);
     if (ui->struct_table) (void)xxwidgets_widget_set_visible(ui->struct_table, kind == SHOW_STRUCT);
     if (ui->code) (void)xxwidgets_widget_set_visible(ui->code, kind == SHOW_CODE);
@@ -425,14 +482,19 @@ static int show_hex(ui_state *ui, xxfv_range range)
     }
 }
 
-static int show_disasm(ui_state *ui, xxfv_range range)
+static int component_fits(ui_state *ui)
+{
+    xxwidgets_rect r = view_rect(ui);
+    return r.width >= UI_HEX_MIN_WIDTH && r.height >= UI_HEX_MIN_HEIGHT;
+}
+
+/* Disassembly as text: a narrow terminal, or when the browser cannot be made. */
+static int show_disasm_text(ui_state *ui, xxfv_range range, size_t mode)
 {
     xxfv_instruction *list = NULL;
-    size_t count = 0, i, mode = xxfv_disasm_default_mode(ui->document);
+    size_t count = 0, i;
     xxfv_text text;
     int ok;
-    ui->shown_range = range;
-    if (!xxfv_range_has_bytes(&range)) return show_code(ui, "(no bytes in the file)\n");
     if (xxfv_disassemble(ui->document, mode, range.offset, range.size, UI_DISASM_LIMIT, &list, &count) != XXFV_OK)
         return show_code(ui, "(disassembly is not available for this architecture)\n");
     xxfv_text_init(&text);
@@ -445,6 +507,220 @@ static int show_disasm(ui_state *ui, xxfv_range range)
     ok = show_code(ui, text.data ? text.data : "");
     xxfv_text_free(&text);
     return ok;
+}
+
+static xxwidgets_status disasm_load(void *user, uint64_t offset, size_t mode, xxwidgets_disasm_page *page)
+{
+    ui_disasm_state *state = (ui_disasm_state *)user;
+    int64_t size = xxfv_document_size(state->document);
+    size_t count = 0, i;
+    const char *name = xxfv_disasm_mode_name(mode);
+    free(state->list);
+    state->list = NULL;
+    memset(page, 0, sizeof(*page));
+    page->file_size = size > 0 ? (uint64_t)size : 0;
+    page->offset = offset;
+    page->next_offset = offset;
+    page->records = state->records;
+    if (size <= 0 || offset >= (uint64_t)size) return XXWIDGETS_OK;
+    if (xxfv_disassemble(state->document, mode, (int64_t)offset, size - (int64_t)offset, UI_DISASM_PAGE, &state->list, &count) != XXFV_OK) count = 0;
+    for (i = 0; i < count; ++i) {
+        state->records[i].offset = (uint64_t)state->list[i].offset;
+        state->records[i].address = state->list[i].address;
+        state->records[i].size = state->list[i].size;
+        state->records[i].bytes = state->list[i].bytes;
+        state->records[i].instruction = state->list[i].text;
+        state->records[i].comment = "";
+    }
+    if (!count) {
+        /* bytes that do not decode: one data byte, so the browser can step on */
+        unsigned char byte = 0;
+        (void)xxfv_read(state->document, (int64_t)offset, &byte, 1);
+        snprintf(state->db_bytes, sizeof(state->db_bytes), "%02X", byte);
+        snprintf(state->db_text, sizeof(state->db_text), "db 0x%02X", byte);
+        state->records[0].offset = offset;
+        state->records[0].address = xxfv_document_offset_to_address(state->document, (int64_t)offset);
+        state->records[0].size = 1;
+        state->records[0].bytes = state->db_bytes;
+        state->records[0].instruction = state->db_text;
+        state->records[0].comment = "";
+        page->count = 1;
+        page->next_offset = offset + 1;
+        page->arm = name && (!strncmp(name, "arm", 3) || !strcmp(name, "thumb"));
+        return XXWIDGETS_OK;
+    }
+    page->count = count;
+    page->next_offset = (uint64_t)(state->list[count - 1].offset + state->list[count - 1].size);
+    page->arm = name && (!strncmp(name, "arm", 3) || !strcmp(name, "thumb"));
+    return XXWIDGETS_OK;
+}
+
+static int show_disasm(ui_state *ui, xxfv_range range)
+{
+    size_t mode = xxfv_disasm_default_mode(ui->document), modes = xxfv_disasm_mode_count(), i;
+    ui->shown_range = range;
+    if (!xxfv_range_has_bytes(&range)) return show_code(ui, "(no bytes in the file)\n");
+    if (mode >= modes) return show_code(ui, "(disassembly is not available for this architecture)\n");
+    if (component_fits(ui) && modes <= 16) {
+        char offset[32];
+        snprintf(offset, sizeof(offset), "0x%llX", (unsigned long long)range.offset);
+        if (!ui->disasm) {
+            xxwidgets_disasm_source source;
+            ui->disasm_state.document = ui->document;
+            for (i = 0; i < modes; ++i) ui->disasm_state.modes[i] = xxfv_disasm_mode_name(i);
+            memset(&source, 0, sizeof(source));
+            source.path = xxfv_document_path(ui->document);
+            source.description = xxfv_document_type_name(ui->document);
+            source.file_size = (uint64_t)xxfv_document_size(ui->document);
+            source.initial_offset = (uint64_t)range.offset;
+            source.mode_names = ui->disasm_state.modes;
+            source.mode_count = modes;
+            source.initial_mode = mode;
+            source.load = disasm_load;
+            source.user = &ui->disasm_state;
+            if (xxwidgets_disasm_browser_create(ui->window, view_rect(ui), &source, &ui->disasm) != XXWIDGETS_OK) ui->disasm = NULL;
+        } else if (xxwidgets_disasm_browser_go_to(ui->disasm, offset) != XXWIDGETS_OK) {
+            destroy_disasm(ui);
+        }
+        if (ui->disasm) {
+            show_only(ui, SHOW_DISASM);
+            return 1;
+        }
+    }
+    return show_disasm_text(ui, range, mode);
+}
+
+static const char *arch_label(xx_arch_t arch)
+{
+    switch (arch) {
+        case XX_ARCH_X86: return "x86";
+        case XX_ARCH_X86_64: return "AMD64";
+        case XX_ARCH_ARM: return "ARM";
+        case XX_ARCH_ARM64: return "ARM64";
+        default: return NULL;
+    }
+}
+
+/* The memory map view over the document's memory map (the Type column of
+ * the page content names the record kinds). */
+static int show_memory_map(ui_state *ui, const xxfv_content *content)
+{
+    const xx_memory_map *map = xxfv_document_memory_map(ui->document);
+    xxwidgets_memory_map_record *records;
+    xxwidgets_memory_map_data data;
+    size_t i, count;
+    int ok = 0;
+    if (!map || !map->record_count || !component_fits(ui) || content->rows != map->record_count) return show_table(ui, content);
+    count = map->record_count < XXWIDGETS_MEMORY_MAP_MAX_RECORDS ? map->record_count : XXWIDGETS_MEMORY_MAP_MAX_RECORDS;
+    records = (xxwidgets_memory_map_record *)calloc(count, sizeof(*records));
+    if (!records) return show_table(ui, content);
+    for (i = 0; i < count; ++i) {
+        const xx_memory_record *r = &map->records[i];
+        records[i].offset = r->is_virtual ? -1 : r->offset;
+        records[i].address = r->address == XX_INVALID_ADDRESS ? XXWIDGETS_MEMORY_MAP_INVALID_ADDRESS : r->address;
+        records[i].size = r->size > 0 ? (uint64_t)r->size : 0;
+        records[i].name = r->name;
+        records[i].type = xxfv_content_cell(content, i, 1);
+        records[i].flags = (r->is_virtual ? XXWIDGETS_MEMORY_MAP_VIRTUAL : 0u) | (r->is_invisible ? XXWIDGETS_MEMORY_MAP_INVISIBLE : 0u);
+    }
+    memset(&data, 0, sizeof(data));
+    data.path = xxfv_document_path(ui->document);
+    data.format = xxfv_document_type_name(ui->document);
+    data.file_size = (uint64_t)xxfv_document_size(ui->document);
+    data.module_address = map->module_address;
+    data.entry_point_address = xxfv_document_entry(ui->document) != XXFV_NO_ADDRESS ? xxfv_document_entry(ui->document) : XXWIDGETS_MEMORY_MAP_INVALID_ADDRESS;
+    data.records = records;
+    data.count = count;
+    data.endianness = map->endian == XX_ENDIAN_BIG ? "BE" : "LE";
+    data.architecture = arch_label(map->arch);
+    if (!ui->memory_map && xxwidgets_memory_map_create(ui->window, view_rect(ui), &ui->memory_map) != XXWIDGETS_OK) ui->memory_map = NULL;
+    if (ui->memory_map && xxwidgets_memory_map_set_data_device(ui->memory_map, &data, xxfv_document_device(ui->document)) == XXWIDGETS_OK) {
+        show_only(ui, SHOW_MEMORY_MAP);
+        ok = 1;
+    } else {
+        destroy_memory_map(ui);
+    }
+    free(records); /* the view copies the rows */
+    return ok ? 1 : show_table(ui, content);
+}
+
+/* The entropy view from precomputed statistics: the regions are the page's
+ * rows (row 0 is the whole file), the curve UI_ENTROPY_SAMPLES blocks, the
+ * byte histogram one pass over the file. */
+int xxfv_entropy_blocks(xxfv_document *document, double *values, size_t count);
+static int show_entropy(ui_state *ui, const xxfv_content *content)
+{
+    int64_t size = xxfv_document_size(ui->document), offset, block;
+    uint64_t *counts = NULL;
+    double *values = NULL, *region_entropy = NULL;
+    xxwidgets_entropy_sample *samples = NULL;
+    xxwidgets_entropy_region *regions = NULL;
+    unsigned char *buffer = NULL;
+    xxwidgets_entropy_statistics stats;
+    size_t i, region_count = 0, sample_count = 0;
+    int ok = 0;
+    if (size <= 0 || !component_fits(ui)) return show_table(ui, content);
+    counts = (uint64_t *)calloc(256, sizeof(*counts));
+    values = (double *)calloc(UI_ENTROPY_SAMPLES, sizeof(*values));
+    samples = (xxwidgets_entropy_sample *)calloc(UI_ENTROPY_SAMPLES, sizeof(*samples));
+    regions = (xxwidgets_entropy_region *)calloc(UI_ENTROPY_REGIONS, sizeof(*regions));
+    region_entropy = (double *)calloc(UI_ENTROPY_REGIONS, sizeof(*region_entropy));
+    buffer = (unsigned char *)malloc(65536);
+    if (!counts || !values || !samples || !regions || !region_entropy || !buffer) goto done;
+    for (offset = 0; offset < size; offset += 65536) {
+        size_t n = (size_t)(size - offset < 65536 ? size - offset : 65536), k;
+        if (!xxfv_read(ui->document, offset, buffer, n)) goto done;
+        for (k = 0; k < n; ++k) counts[buffer[k]]++;
+    }
+    block = (size + UI_ENTROPY_SAMPLES - 1) / UI_ENTROPY_SAMPLES;
+    if (block <= 0) block = 1;
+    if (xxfv_entropy_blocks(ui->document, values, UI_ENTROPY_SAMPLES)) {
+        for (i = 0; i < UI_ENTROPY_SAMPLES && (int64_t)i * block < size; ++i) {
+            samples[sample_count].offset = (uint64_t)((int64_t)i * block);
+            samples[sample_count].size = (uint64_t)(block < size - (int64_t)i * block ? block : size - (int64_t)i * block);
+            samples[sample_count].entropy = values[i];
+            sample_count++;
+        }
+    }
+    for (i = 1; i < content->rows && region_count < UI_ENTROPY_REGIONS; ++i) {
+        const xxfv_range *r = &content->row_ranges[i];
+        if (r->offset < 0 || r->size <= 0 || r->offset >= size) continue;
+        regions[region_count].offset = (uint64_t)r->offset;
+        regions[region_count].size = (uint64_t)(r->size < size - r->offset ? r->size : size - r->offset);
+        regions[region_count].name = xxfv_content_cell(content, i, 0);
+        region_entropy[region_count] = atof(xxfv_content_cell(content, i, 3));
+        region_count++;
+    }
+    memset(&stats, 0, sizeof(stats));
+    stats.size = (uint64_t)size;
+    stats.file_type = xxfv_document_type_name(ui->document);
+    stats.total = 0.0; /* the view checks it against the histogram */
+    for (i = 0; i < 256; ++i)
+        if (counts[i]) {
+            double p = (double)counts[i] / (double)size;
+            stats.total -= p * log2(p);
+        }
+    stats.counts = counts;
+    stats.regions = regions;
+    stats.region_entropy = region_entropy;
+    stats.region_count = region_count;
+    stats.samples = samples;
+    stats.sample_count = sample_count;
+    if (!ui->entropy && xxwidgets_entropy_create(ui->window, view_rect(ui), &ui->entropy) != XXWIDGETS_OK) ui->entropy = NULL;
+    if (ui->entropy && xxwidgets_entropy_set_statistics(ui->entropy, &stats) == XXWIDGETS_OK) {
+        show_only(ui, SHOW_ENTROPY);
+        ok = 1;
+    } else {
+        destroy_entropy(ui);
+    }
+done:
+    free(counts);
+    free(values);
+    free(samples);
+    free(regions);
+    free(region_entropy);
+    free(buffer);
+    return ok ? 1 : show_table(ui, content);
 }
 
 static void set_title(ui_state *ui, const char *extra)
@@ -483,6 +759,8 @@ static int show_node(ui_state *ui, size_t id)
         case XXFV_VIEW_HEX: ok = show_hex(ui, ui->content.range); break;
         case XXFV_VIEW_DISASM: ok = show_disasm(ui, ui->content.range); break;
         case XXFV_VIEW_STRUCT: ok = show_struct(ui, &ui->content); break;
+        case XXFV_VIEW_MEMORY_MAP: ok = show_memory_map(ui, &ui->content); break;
+        case XXFV_VIEW_ENTROPY: ok = show_entropy(ui, &ui->content); break;
         default: ok = show_table(ui, &ui->content); break;
     }
     if (ok && !ui->smoke) {
@@ -505,6 +783,16 @@ static xxfv_range selected_range(ui_state *ui, int *row_out)
     else if (ui->shown == SHOW_STRUCT && ui->struct_table) {
         size_t index = SIZE_MAX;
         if (xxwidgets_data_struct_table_get_selection(ui->struct_table, &index, NULL) == XXWIDGETS_OK && index < ui->content.rows) row = (int)index;
+    } else if (ui->shown == SHOW_MEMORY_MAP && ui->memory_map) {
+        /* the view may hide rows: map the selected record back by its fields */
+        xxwidgets_widget *table = xxwidgets_memory_map_control(ui->memory_map, XXWIDGETS_MEMORY_MAP_TABLE);
+        xxwidgets_memory_map_record record;
+        size_t index = SIZE_MAX, i;
+        if (table && xxwidgets_memory_map_table_get_selection(table, &index, &record) == XXWIDGETS_OK && index != SIZE_MAX)
+            for (i = 0; i < ui->content.rows && row < 0; ++i)
+                if (ui->content.row_ranges[i].offset == (record.flags & XXWIDGETS_MEMORY_MAP_VIRTUAL ? -1 : record.offset) &&
+                    (uint64_t)ui->content.row_ranges[i].size == record.size && !strcmp(xxfv_content_cell(&ui->content, i, 0), record.name ? record.name : ""))
+                    row = (int)i;
     }
     if (row >= 0 && (size_t)row < ui->content.rows) {
         xxfv_range range = ui->content.row_ranges[row];
@@ -512,7 +800,7 @@ static xxfv_range selected_range(ui_state *ui, int *row_out)
         if (range.offset < 0 && range.address != XXFV_NO_ADDRESS) range.offset = xxfv_document_address_to_offset(ui->document, range.address);
         return range;
     }
-    if (ui->shown == SHOW_HEX || ui->shown == SHOW_CODE) return ui->shown_range.offset >= 0 ? ui->shown_range : ui->content.range;
+    if (ui->shown == SHOW_HEX || ui->shown == SHOW_CODE || ui->shown == SHOW_DISASM) return ui->shown_range.offset >= 0 ? ui->shown_range : ui->content.range;
     return ui->content.range.offset >= 0 ? ui->content.range : xxfv_node_get(ui->document, ui->node)->range;
 }
 
@@ -548,7 +836,7 @@ static void go_disasm(ui_state *ui)
 
 static void close_document(ui_state *ui)
 {
-    destroy_hex(ui);
+    destroy_components(ui);
     if (ui->tree) (void)xxwidgets_treeview_set_source(ui->tree, NULL);
     if (ui->has_content) xxfv_content_free(&ui->content);
     ui->has_content = 0;
@@ -707,8 +995,16 @@ static void copy_view(ui_state *ui)
         }
         status = xxwidgets_clipboard_set_text(ui->window, text);
         free(text);
+    } else if ((ui->shown == SHOW_MEMORY_MAP || ui->shown == SHOW_ENTROPY) && ui->has_content) {
+        char *text = content_text(&ui->content);
+        if (!text) {
+            set_status(ui, "Nothing to copy.");
+            return;
+        }
+        status = xxwidgets_clipboard_set_text(ui->window, text);
+        free(text);
     } else {
-        set_status(ui, "Use the hex view's Copy buttons.");
+        set_status(ui, "Use the view's Copy buttons.");
         return;
     }
     if (status == XXWIDGETS_OK) set_status(ui, "Copied.");
@@ -849,9 +1145,15 @@ static void layout(ui_state *ui)
     if (ui->table) (void)xxwidgets_widget_set_rect(ui->table, r);
     if (ui->struct_table) (void)xxwidgets_widget_set_rect(ui->struct_table, r);
     if (ui->code) (void)xxwidgets_widget_set_rect(ui->code, r);
-    if (ui->hex) {
-        if (r.width >= UI_HEX_MIN_WIDTH && r.height >= UI_HEX_MIN_HEIGHT) (void)xxwidgets_hexview_browser_set_rect(ui->hex, r);
-        else ui->pending = ACT_PAGE; /* too small now: rebuild the page */
+    if (ui->hex || ui->disasm || ui->memory_map || ui->entropy) {
+        if (r.width >= UI_HEX_MIN_WIDTH && r.height >= UI_HEX_MIN_HEIGHT) {
+            if (ui->hex) (void)xxwidgets_hexview_browser_set_rect(ui->hex, r);
+            if (ui->disasm) (void)xxwidgets_disasm_browser_set_rect(ui->disasm, r);
+            if (ui->memory_map) (void)xxwidgets_memory_map_set_rect(ui->memory_map, r);
+            if (ui->entropy) (void)xxwidgets_entropy_set_rect(ui->entropy, r);
+        } else {
+            ui->pending = ACT_PAGE; /* too small now: rebuild the page */
+        }
     }
     (void)xxwidgets_widget_set_rect(ui->status, (xxwidgets_rect){1, b.height - 1, b.width - 2, 1});
 }
@@ -940,6 +1242,9 @@ static void on_event(xxwidgets_app *app, const xxwidgets_event *e, void *user)
     ui_state *ui = (ui_state *)user;
     (void)app;
     if (ui->hex) (void)xxwidgets_hexview_browser_handle_event(ui->hex, e);
+    if (ui->disasm) (void)xxwidgets_disasm_browser_handle_event(ui->disasm, e);
+    if (ui->memory_map) (void)xxwidgets_memory_map_handle_event(ui->memory_map, e);
+    if (ui->entropy) (void)xxwidgets_entropy_handle_event(ui->entropy, e);
     if (e->type == XXWIDGETS_EVENT_CLOSE && e->widget == ui->window) {
         ui->running = 0;
         return;
@@ -1161,13 +1466,19 @@ static size_t shown_rows(ui_state *ui)
         case SHOW_STRUCT: return xxwidgets_data_struct_table_count(ui->struct_table);
         case SHOW_CODE: return xxwidgets_codeview_line_count(ui->code);
         case SHOW_HEX: return 1;
+        case SHOW_DISASM: return xxwidgets_disasm_browser_count(ui->disasm);
+        case SHOW_MEMORY_MAP: {
+            xxwidgets_widget *table = xxwidgets_memory_map_control(ui->memory_map, XXWIDGETS_MEMORY_MAP_TABLE);
+            return table ? xxwidgets_memory_map_table_count(table) : 0;
+        }
+        case SHOW_ENTROPY: return xxwidgets_entropy_region_count(ui->entropy);
         default: return 0;
     }
 }
 
 static int smoke_test(ui_state *ui, const char *file, size_t limit, const char *find_text)
 {
-    size_t id, visited = 0, errors = 0, rows = 0, kinds[5] = {0, 0, 0, 0, 0};
+    size_t id, visited = 0, errors = 0, rows = 0, kinds[SHOW_COUNT] = {0};
     int polls;
     if (!open_document(ui, file)) {
         fprintf(stderr, "smoke: cannot open %s\n", file);
@@ -1188,6 +1499,30 @@ static int smoke_test(ui_state *ui, const char *file, size_t limit, const char *
             fprintf(stderr, "smoke: %s: the view has %zu rows for %zu\n", path ? path : "?", shown_rows(ui), expected);
             free(path);
             return 1;
+        }
+        /* components: the memory map may hide invisible records; the entropy
+         * view shows the regions after the whole-file row */
+        if (ui->shown == SHOW_MEMORY_MAP && (shown_rows(ui) > expected || (expected && !shown_rows(ui)))) {
+            char *path = xxfv_node_path(ui->document, id);
+            fprintf(stderr, "smoke: %s: the memory map shows %zu records for %zu\n", path ? path : "?", shown_rows(ui), expected);
+            free(path);
+            return 1;
+        }
+        if (ui->shown == SHOW_ENTROPY && expected && shown_rows(ui) > expected - 1) {
+            char *path = xxfv_node_path(ui->document, id);
+            fprintf(stderr, "smoke: %s: the entropy view has %zu regions for %zu rows\n", path ? path : "?", shown_rows(ui), expected);
+            free(path);
+            return 1;
+        }
+        if (ui->shown == SHOW_DISASM && ui->content.view == XXFV_VIEW_DISASM && xxfv_range_has_bytes(&ui->content.range)) {
+            xxwidgets_disasm_record first;
+            if (xxwidgets_disasm_browser_count(ui->disasm) &&
+                (xxwidgets_disasm_browser_get_record(ui->disasm, 0, &first) != XXWIDGETS_OK || first.offset != (uint64_t)ui->content.range.offset)) {
+                char *path = xxfv_node_path(ui->document, id);
+                fprintf(stderr, "smoke: %s: the disassembly does not start at 0x%llX\n", path ? path : "?", (unsigned long long)ui->content.range.offset);
+                free(path);
+                return 1;
+            }
         }
         rows += shown_rows(ui);
         ++kinds[ui->shown];
@@ -1224,9 +1559,10 @@ static int smoke_test(ui_state *ui, const char *file, size_t limit, const char *
     }
     for (polls = 0; polls < 5; ++polls)
         if (xxwidgets_app_poll(ui->app, 10) != XXWIDGETS_OK) return 1;
-    printf("smoke: %s, %s, %zu pages shown (%zu nodes), tables %zu, structures %zu, text %zu, hex %zu, rows %zu, unreadable %zu, tree %zu, primary %s\n", file,
-           xxfv_document_type_name(ui->document), visited, xxfv_node_count(ui->document) - 1, kinds[SHOW_TABLE], kinds[SHOW_STRUCT], kinds[SHOW_CODE], kinds[SHOW_HEX],
-           rows, errors, xxwidgets_treeview_count(ui->tree), xxfv_document_is_primary(ui->document) ? "yes" : "no");
+    printf("smoke: %s, %s, %zu pages shown (%zu nodes), tables %zu, structures %zu, text %zu, hex %zu, disasm %zu, memory map %zu, entropy %zu, rows %zu, "
+           "unreadable %zu, tree %zu, primary %s\n",
+           file, xxfv_document_type_name(ui->document), visited, xxfv_node_count(ui->document) - 1, kinds[SHOW_TABLE], kinds[SHOW_STRUCT], kinds[SHOW_CODE], kinds[SHOW_HEX],
+           kinds[SHOW_DISASM], kinds[SHOW_MEMORY_MAP], kinds[SHOW_ENTROPY], rows, errors, xxwidgets_treeview_count(ui->tree), xxfv_document_is_primary(ui->document) ? "yes" : "no");
     return 0;
 }
 
@@ -1325,10 +1661,12 @@ int xxfv_shell_run(const xxfv_app *app, int argc, char **argv, xxwidgets_backend
             break;
         }
         if (ui.hex) (void)xxwidgets_hexview_browser_process(ui.hex);
+        if (ui.disasm) (void)xxwidgets_disasm_browser_process(ui.disasm);
+        if (ui.memory_map) (void)xxwidgets_memory_map_process(ui.memory_map);
         while (ui.running && ui.pending != ACT_NONE) run_pending(&ui);
     }
 done:
-    destroy_hex(&ui);
+    destroy_components(&ui);
     if (ui.tree) (void)xxwidgets_treeview_set_source(ui.tree, NULL);
     if (ui.has_content) xxfv_content_free(&ui.content);
     xxfv_document_close(ui.document);
