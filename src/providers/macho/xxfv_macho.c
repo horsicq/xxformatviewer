@@ -6,14 +6,15 @@
  * macho.xxds (XX_MACHO_DATA_STRUCT_*), looked up by their file offset. A thin
  * file uses the document's reader (xxfv_struct_*); each slice of a fat file
  * has its own xx_macho reader over a sub-device, and its structures are
- * shifted to file offsets here. The tables the reader does not expose
- * (load commands, segments/sections, dylibs, rebase/bind opcode streams,
- * export trie, nlist symbols, string table, indirect symbols, relocations,
- * function starts, data in code, code-signature blobs, chained-fixup
- * imports) are decoded natively with bounds checks and row caps. */
+ * shifted to file offsets here. Typed reader cursors decode load commands,
+ * sections, dyld streams, export tries, dynamic-symbol tables, function starts,
+ * data-in-code and chained fixups. Native symbol/string and code-signature
+ * display helpers retain bounds checks and row caps. */
 #include "xxformatviewer/xxformatviewer.h"
 
 #include <xxfclib/formats/executable/macho/xx_macho.h>
+#include <xxfclib/formats/executable/macho/xx_macho_records.h>
+#include <xxfclib/formats/executable/machofat/xx_machofat.h>
 #include <xxfclib/formats/xx_format_streams.h>
 #include <xxfclib/io/xx_io.h>
 #include <xxfclib/strings/xx_string.h>
@@ -69,7 +70,9 @@ enum {
     P_CHAINED_IMPORTS,
     P_EXCEPTIONS,
     P_OVERLAY,
-    P_ENTRY
+    P_ENTRY,
+    P_CHAINED_STARTS,
+    P_CHAINED_FIXUPS
 };
 
 /* node->index: image (8 bits) | id (16 bits) | item (40 bits) */
@@ -81,6 +84,8 @@ enum {
 typedef struct mcommand {
     int64_t offset; /* relative to the image */
     uint32_t cmd, size;
+    xx_macho_load_command decoded;
+    char text[1024]; /* cursor strings copied before the next record */
 } mcommand;
 
 typedef struct msegment {
@@ -207,14 +212,6 @@ static int img_read(xxfv_document *document, const mimage *img, int64_t rel, voi
     return xxfv_read(document, img->base + rel, buffer, size);
 }
 
-static int img_u32(xxfv_document *document, const mimage *img, int64_t rel, uint32_t *value)
-{
-    uint8_t b[4];
-    if (!img_read(document, img, rel, b, 4)) return 0;
-    *value = get32(b, img->big);
-    return 1;
-}
-
 /* A file range of the image: relative offset/size clipped to the image. */
 static xxfv_range img_range(const mimage *img, int64_t rel, int64_t size, uint64_t address)
 {
@@ -247,42 +244,6 @@ static uint8_t *img_payload(xxfv_document *document, const mimage *img, int64_t 
     data[size] = 0;
     *out_size = (size_t)size;
     return data;
-}
-
-static int read_uleb(const uint8_t *data, size_t size, size_t *position, uint64_t *value)
-{
-    uint64_t result = 0;
-    unsigned shift = 0;
-    while (*position < size) {
-        uint8_t b = data[(*position)++];
-        if (shift < 64) result |= (uint64_t)(b & 0x7F) << shift;
-        shift += 7;
-        if (!(b & 0x80)) {
-            *value = result;
-            return 1;
-        }
-        if (shift > 70) return 0;
-    }
-    return 0;
-}
-
-static int read_sleb(const uint8_t *data, size_t size, size_t *position, int64_t *value)
-{
-    int64_t result = 0;
-    unsigned shift = 0;
-    uint8_t b = 0;
-    while (*position < size) {
-        b = data[(*position)++];
-        if (shift < 64) result |= (int64_t)((uint64_t)(b & 0x7F) << shift);
-        shift += 7;
-        if (!(b & 0x80)) {
-            if (shift < 64 && (b & 0x40)) result |= (int64_t)(~(uint64_t)0 << shift);
-            *value = result;
-            return 1;
-        }
-        if (shift > 70) return 0;
-    }
-    return 0;
 }
 
 static void copy_name(char *out, const uint8_t *in, size_t size)
@@ -518,18 +479,6 @@ static int64_t img_offset(const mimage *img, uint64_t address)
     return -1;
 }
 
-/* The base address of the image (the segment mapping file offset 0). */
-static uint64_t img_text_base(const mimage *img)
-{
-    uint32_t i;
-    for (i = 0; i < img->segment_count; ++i)
-        if (img->segments[i].fileoff == 0 && img->segments[i].filesize) return img->segments[i].vmaddr;
-    for (i = 0; i < img->segment_count; ++i)
-        if (!strcmp(img->segments[i].name, "__TEXT")) return img->segments[i].vmaddr;
-    return 0;
-}
-
-/* Disassembler mode of the image's CPU (xxfv_disasm_mode_name index). */
 static size_t img_mode(const mimage *img)
 {
     const char *name;
@@ -703,271 +652,216 @@ static int push_section(mimage *img, uint32_t *capacity, const msection *s)
     return 1;
 }
 
-static void linkedit(xxfv_document *document, const mimage *img, int64_t offset, mlinkedit *out)
+static Abstractformat *image_reader(xxfv_document *document, const mimage *img)
 {
-    uint8_t b[16];
-    if (!img_read(document, img, offset, b, 16)) return;
+    return img->reader ? xx_macho_to_format(img->reader) : xxfv_document_reader(document);
+}
+
+static void linkedit(const xx_macho_load_command *c, mlinkedit *out)
+{
+    if (!c->typed) return;
     out->present = 1;
-    out->command = offset;
-    out->dataoff = get32(b + 8, img->big);
-    out->datasize = get32(b + 12, img->big);
+    out->command = c->offset;
+    out->dataoff = c->data.linkedit.dataoff;
+    out->datasize = c->data.linkedit.datasize;
 }
 
 static void note_end(mimage *img, uint64_t offset, uint64_t size)
 {
-    if (offset < (uint64_t)img->size && size && offset + size > (uint64_t)img->end)
-        img->end = (int64_t)(offset + size > (uint64_t)img->size ? (uint64_t)img->size : offset + size);
-}
-
-/* Program counter of a LC_THREAD/LC_UNIXTHREAD state; 0 none. */
-static uint64_t thread_pc(xxfv_document *document, const mimage *img, const mcommand *c)
-{
-    int64_t position = c->offset + 8, end = c->offset + c->size;
-    unsigned guard = 0;
-    while (position + 8 <= end && guard++ < 16) {
-        uint32_t flavor, count;
-        uint8_t b[8];
-        int64_t state = position + 8;
-        if (!img_u32(document, img, position, &flavor) || !img_u32(document, img, position + 4, &count)) return 0;
-        if (count > 0x10000 || state + (int64_t)count * 4 > end) return 0;
-        if (img->cputype == 0x01000007 && flavor == 4 && count >= 34 && img_read(document, img, state + 16 * 8, b, 8)) return get64(b, img->big);
-        if (img->cputype == 7 && flavor == 1 && count >= 16 && img_read(document, img, state + 10 * 4, b, 4)) return get32(b, img->big);
-        if (img->cputype == 0x0100000C && flavor == 6 && count >= 68 && img_read(document, img, state + 32 * 8, b, 8)) return get64(b, img->big);
-        if (img->cputype == 12 && flavor == 1 && count >= 17 && img_read(document, img, state + 15 * 4, b, 4)) return get32(b, img->big);
-        if (img->cputype == 18 && flavor == 1 && count >= 1 && img_read(document, img, state, b, 4)) return get32(b, img->big);
-        position = state + (int64_t)count * 4;
-    }
-    return 0;
+    uint64_t end;
+    if (offset >= (uint64_t)img->size || !size) return;
+    if (size > (uint64_t)img->size - offset) size = (uint64_t)img->size - offset;
+    end = offset + size;
+    if (end > (uint64_t)img->end) img->end = (int64_t)end;
 }
 
 static xxfv_status image_parse(xxfv_document *document, mimage *img)
 {
-    uint8_t h[32];
-    uint32_t i, section_capacity = 0;
-    int64_t position, end;
-    if (!img_read(document, img, 0, h, 28) || !is_thin_magic(h, &img->is64, &img->big)) return XXFV_OK;
-    img->magic = get32(h, img->big);
-    img->cputype = get32(h + 4, img->big);
-    img->cpusubtype = get32(h + 8, img->big);
-    img->filetype = get32(h + 12, img->big);
-    img->ncmds = get32(h + 16, img->big);
-    img->sizeofcmds = get32(h + 20, img->big);
-    img->flags = get32(h + 24, img->big);
+    Abstractformat *reader = image_reader(document, img);
+    xx_macho_header h;
+    xx_macho_load_command_state *commands;
+    xx_macho_section_state *sections;
+    const xx_macho_load_command *c;
+    const xx_macho_section *section;
+    uint32_t count, i, section_capacity = 0;
+    if (!reader || !xx_macho_get_header(reader, &h, NULL)) return XXFV_OK;
+    img->is64 = h.is_64;
+    img->big = h.big_endian;
+    img->magic = h.magic;
+    img->cputype = h.cpu_type;
+    img->cpusubtype = h.cpu_subtype;
+    img->filetype = h.file_type;
+    img->ncmds = h.ncmds;
+    img->sizeofcmds = h.sizeofcmds;
+    img->flags = h.flags;
     img->header_size = img->is64 ? 32 : 28;
     img->entry = XXFV_NO_ADDRESS;
-    if (img->header_size > img->size) return XXFV_OK;
     img->valid = 1;
     img->end = img->header_size;
     note_end(img, (uint64_t)img->header_size, img->sizeofcmds);
-    /* the load commands */
-    {
-        uint32_t count = img->ncmds > MACHO_MAX_COMMANDS ? MACHO_MAX_COMMANDS : img->ncmds;
-        img->commands = (mcommand *)calloc(count ? count : 1, sizeof(mcommand));
-        if (!img->commands) return XXFV_NO_MEMORY;
-        position = img->header_size;
-        end = img->header_size + (int64_t)img->sizeofcmds;
-        if (end > img->size) end = img->size;
-        for (i = 0; i < count; ++i) {
-            uint32_t cmd, size;
-            if (position + 8 > end || !img_u32(document, img, position, &cmd) || !img_u32(document, img, position + 4, &size) || size < 8 ||
-                (int64_t)size > end - position)
-                break;
-            img->commands[img->command_count].offset = position;
-            img->commands[img->command_count].cmd = cmd;
-            img->commands[img->command_count].size = size;
-            ++img->command_count;
-            position += size;
+    count = img->ncmds > MACHO_MAX_COMMANDS ? MACHO_MAX_COMMANDS : img->ncmds;
+    img->commands = (mcommand *)calloc(count ? count : 1, sizeof(mcommand));
+    img->segments = (msegment *)calloc(count ? count : 1, sizeof(msegment));
+    if (!img->commands || !img->segments) return XXFV_NO_MEMORY;
+    commands = xx_macho_create_load_commands_reading(reader, NULL);
+    if (!commands) return XXFV_NO_MEMORY;
+    while (commands && img->command_count < count && (c = xx_macho_get_current_load_command(reader, commands)) != NULL) {
+        mcommand *saved = &img->commands[img->command_count++];
+        saved->offset = c->offset;
+        saved->cmd = c->cmd;
+        saved->size = c->cmdsize;
+        saved->decoded = *c;
+        if (c->typed) {
+            const char *text = NULL;
+            switch (c->cmd) {
+                case XX_MACHO_LOAD_DYLIB: case XX_MACHO_LOAD_ID_DYLIB: case XX_MACHO_LOAD_WEAK_DYLIB:
+                case XX_MACHO_LOAD_REEXPORT_DYLIB: case XX_MACHO_LOAD_LAZY_DYLIB: case XX_MACHO_LOAD_UPWARD_DYLIB:
+                    text = c->data.dylib.name;
+                    saved->decoded.data.dylib.name = saved->text;
+                    break;
+                case XX_MACHO_LOAD_DYLINKER: case XX_MACHO_LOAD_ID_DYLINKER: case XX_MACHO_LOAD_RPATH:
+                case XX_MACHO_LOAD_DYLD_ENVIRONMENT: case XX_MACHO_LOAD_SUB_FRAMEWORK: case XX_MACHO_LOAD_SUB_UMBRELLA:
+                case XX_MACHO_LOAD_SUB_CLIENT: case XX_MACHO_LOAD_SUB_LIBRARY: case XX_MACHO_LOAD_TARGET_TRIPLE:
+                    text = c->data.string.value;
+                    saved->decoded.data.string.value = saved->text;
+                    break;
+                default: break;
+            }
+            if (text) snprintf(saved->text, sizeof(saved->text), "%s", text);
         }
-        img->commands_cut = img->command_count < img->ncmds;
+        if (!xx_macho_load_command_move_to_next(reader, commands, NULL)) break;
     }
-    /* segments and sections */
+    xx_macho_free_load_commands_reading(reader, commands);
+    img->commands_cut = img->command_count < img->ncmds;
     for (i = 0; i < img->command_count; ++i) {
-        const mcommand *c = &img->commands[i];
+        c = &img->commands[i].decoded;
+        if (!c->typed) continue;
         if (c->cmd == XX_MACHO_LOAD_SEGMENT || c->cmd == XX_MACHO_LOAD_SEGMENT_64) {
-            int wide = c->cmd == XX_MACHO_LOAD_SEGMENT_64;
-            uint8_t b[72];
-            uint32_t need = wide ? 72u : 56u, sect_size = wide ? 80u : 68u, n;
-            msegment *seg;
-            if (c->size < need || !img_read(document, img, c->offset, b, need)) continue;
-            if (!img->segments) {
-                img->segments = (msegment *)calloc(img->command_count, sizeof(msegment));
-                if (!img->segments) return XXFV_NO_MEMORY;
-            }
-            seg = &img->segments[img->segment_count];
-            copy_name(seg->name, b + 8, 16);
-            if (wide) {
-                seg->vmaddr = get64(b + 24, img->big);
-                seg->vmsize = get64(b + 32, img->big);
-                seg->fileoff = get64(b + 40, img->big);
-                seg->filesize = get64(b + 48, img->big);
-                seg->maxprot = get32(b + 56, img->big);
-                seg->initprot = get32(b + 60, img->big);
-                seg->nsects = get32(b + 64, img->big);
-                seg->flags = get32(b + 68, img->big);
-            } else {
-                seg->vmaddr = get32(b + 24, img->big);
-                seg->vmsize = get32(b + 28, img->big);
-                seg->fileoff = get32(b + 32, img->big);
-                seg->filesize = get32(b + 36, img->big);
-                seg->maxprot = get32(b + 40, img->big);
-                seg->initprot = get32(b + 44, img->big);
-                seg->nsects = get32(b + 48, img->big);
-                seg->flags = get32(b + 52, img->big);
-            }
+            const xx_macho_segment *source = &c->data.segment;
+            msegment *seg = &img->segments[img->segment_count++];
+            copy_name(seg->name, (const uint8_t *)source->name, 16);
+            seg->vmaddr = source->virtual_address;
+            seg->vmsize = source->virtual_size;
+            seg->fileoff = source->file_offset;
+            seg->filesize = source->file_size;
+            seg->maxprot = source->maximum_protection;
+            seg->initprot = source->initial_protection;
+            seg->nsects = source->section_count;
+            seg->flags = source->flags;
             seg->command = c->offset;
-            seg->first_section = img->section_count;
             note_end(img, seg->fileoff, seg->filesize);
-            for (n = 0; n < seg->nsects && need + (uint64_t)(n + 1) * sect_size <= c->size; ++n) {
-                uint8_t s[80];
-                msection sec;
-                int64_t at = c->offset + need + (int64_t)n * sect_size;
-                if (!img_read(document, img, at, s, sect_size)) break;
-                memset(&sec, 0, sizeof(sec));
-                copy_name(sec.sectname, s, 16);
-                copy_name(sec.segname, s + 16, 16);
-                if (wide) {
-                    sec.addr = get64(s + 32, img->big);
-                    sec.size = get64(s + 40, img->big);
-                    sec.offset = get32(s + 48, img->big);
-                    sec.align = get32(s + 52, img->big);
-                    sec.reloff = get32(s + 56, img->big);
-                    sec.nreloc = get32(s + 60, img->big);
-                    sec.flags = get32(s + 64, img->big);
-                    sec.reserved1 = get32(s + 68, img->big);
-                    sec.reserved2 = get32(s + 72, img->big);
-                    sec.reserved3 = get32(s + 76, img->big);
-                } else {
-                    sec.addr = get32(s + 32, img->big);
-                    sec.size = get32(s + 36, img->big);
-                    sec.offset = get32(s + 40, img->big);
-                    sec.align = get32(s + 44, img->big);
-                    sec.reloff = get32(s + 48, img->big);
-                    sec.nreloc = get32(s + 52, img->big);
-                    sec.flags = get32(s + 56, img->big);
-                    sec.reserved1 = get32(s + 60, img->big);
-                    sec.reserved2 = get32(s + 64, img->big);
-                }
-                sec.header = at;
-                sec.segment = img->segment_count;
-                if (!push_section(img, &section_capacity, &sec)) break;
-                if (!section_is_zerofill(&sec)) note_end(img, sec.offset, sec.size);
-                if (sec.nreloc) note_end(img, sec.reloff, (uint64_t)sec.nreloc * 8);
-            }
-            seg->section_count = img->section_count - seg->first_section;
-            ++img->segment_count;
         }
     }
-    /* the other commands */
+    sections = xx_macho_create_sections_reading(reader, NULL);
+    if (!sections) return XXFV_NO_MEMORY;
+    while (sections && (section = xx_macho_get_current_section(reader, sections)) != NULL) {
+        msection sec;
+        msegment *seg;
+        if (section->segment_index >= img->segment_count) break;
+        memset(&sec, 0, sizeof(sec));
+        copy_name(sec.sectname, (const uint8_t *)section->sectname, 16);
+        copy_name(sec.segname, (const uint8_t *)section->segname, 16);
+        sec.addr = section->addr; sec.size = section->size;
+        sec.offset = section->offset; sec.align = section->align;
+        sec.reloff = section->reloff; sec.nreloc = section->nreloc;
+        sec.flags = section->flags; sec.reserved1 = section->reserved1;
+        sec.reserved2 = section->reserved2; sec.reserved3 = section->reserved3;
+        sec.header = section->header_offset; sec.segment = section->segment_index;
+        seg = &img->segments[sec.segment];
+        if (!seg->section_count) seg->first_section = img->section_count;
+        if (!push_section(img, &section_capacity, &sec)) break;
+        ++seg->section_count;
+        if (!section_is_zerofill(&sec)) note_end(img, sec.offset, sec.size);
+        if (sec.nreloc) note_end(img, sec.reloff, (uint64_t)sec.nreloc * 8);
+        if (!xx_macho_section_move_to_next(reader, sections, NULL)) break;
+    }
+    xx_macho_free_sections_reading(reader, sections);
     for (i = 0; i < img->command_count; ++i) {
-        const mcommand *c = &img->commands[i];
-        uint8_t b[64];
+        c = &img->commands[i].decoded;
+        if (c->cmd == XX_MACHO_LOAD_DYLIB || c->cmd == XX_MACHO_LOAD_WEAK_DYLIB || c->cmd == XX_MACHO_LOAD_REEXPORT_DYLIB ||
+            c->cmd == XX_MACHO_LOAD_LAZY_DYLIB || c->cmd == XX_MACHO_LOAD_UPWARD_DYLIB) ++img->library_count;
+        if (!c->typed) continue;
         switch (c->cmd) {
             case XX_MACHO_LOAD_SYMTAB:
-                if (!img->has_symtab && c->size >= 24 && img_read(document, img, c->offset, b, 24)) {
+                if (!img->has_symtab) {
                     img->has_symtab = 1;
-                    img->symoff = get32(b + 8, img->big);
-                    img->nsyms = get32(b + 12, img->big);
-                    img->stroff = get32(b + 16, img->big);
-                    img->strsize = get32(b + 20, img->big);
+                    img->symoff = c->data.symtab.symoff; img->nsyms = c->data.symtab.nsyms;
+                    img->stroff = c->data.symtab.stroff; img->strsize = c->data.symtab.strsize;
                     note_end(img, img->symoff, (uint64_t)img->nsyms * (img->is64 ? 16 : 12));
                     note_end(img, img->stroff, img->strsize);
                 }
                 break;
             case XX_MACHO_LOAD_DYSYMTAB:
-                if (!img->has_dysymtab && c->size >= 80) {
-                    uint8_t d[80];
-                    unsigned k;
-                    if (!img_read(document, img, c->offset, d, 80)) break;
+                if (!img->has_dysymtab) {
                     img->has_dysymtab = 1;
-                    for (k = 0; k < 18; ++k) img->dys[k] = get32(d + 8 + k * 4, img->big);
+#define DYS(index, member) img->dys[index] = c->data.dysymtab.member
+                    DYS(0, ilocalsym); DYS(1, nlocalsym); DYS(2, iextdefsym); DYS(3, nextdefsym);
+                    DYS(4, iundefsym); DYS(5, nundefsym); DYS(6, tocoff); DYS(7, ntoc);
+                    DYS(8, modtaboff); DYS(9, nmodtab); DYS(10, extrefsymoff); DYS(11, nextrefsyms);
+                    DYS(12, indirectsymoff); DYS(13, nindirectsyms); DYS(14, extreloff); DYS(15, nextrel);
+                    DYS(16, locreloff); DYS(17, nlocrel);
+#undef DYS
                     note_end(img, img->dys[12], (uint64_t)img->dys[13] * 4);
                 }
                 break;
-            case XX_MACHO_LOAD_DYLD_INFO:
-            case XX_MACHO_LOAD_DYLD_INFO_ONLY:
-                if (!img->has_dyld_info && c->size >= 48 && img_read(document, img, c->offset, b, 48)) {
+            case XX_MACHO_LOAD_DYLD_INFO: case XX_MACHO_LOAD_DYLD_INFO_ONLY:
+                if (!img->has_dyld_info) {
                     unsigned k;
-                    img->has_dyld_info = 1;
-                    img->dyld_only = c->cmd == XX_MACHO_LOAD_DYLD_INFO_ONLY;
+                    img->has_dyld_info = 1; img->dyld_only = c->cmd == XX_MACHO_LOAD_DYLD_INFO_ONLY;
                     img->dyld_command = c->offset;
-                    for (k = 0; k < 10; ++k) img->dyld[k] = get32(b + 8 + k * 4, img->big);
+#define DYLD(index, member) img->dyld[index] = c->data.dyld_info.member
+                    DYLD(0, rebase_off); DYLD(1, rebase_size); DYLD(2, bind_off); DYLD(3, bind_size);
+                    DYLD(4, weak_bind_off); DYLD(5, weak_bind_size); DYLD(6, lazy_bind_off); DYLD(7, lazy_bind_size);
+                    DYLD(8, export_off); DYLD(9, export_size);
+#undef DYLD
                     for (k = 0; k < 10; k += 2) note_end(img, img->dyld[k], img->dyld[k + 1]);
                 }
                 break;
-            case XX_MACHO_LOAD_FUNCTION_STARTS:
-                if (!img->function_starts.present) linkedit(document, img, c->offset, &img->function_starts);
-                note_end(img, img->function_starts.dataoff, img->function_starts.datasize);
-                break;
-            case XX_MACHO_LOAD_DATA_IN_CODE:
-                if (!img->data_in_code.present) linkedit(document, img, c->offset, &img->data_in_code);
-                note_end(img, img->data_in_code.dataoff, img->data_in_code.datasize);
-                break;
-            case XX_MACHO_LOAD_CODE_SIGNATURE:
-                if (!img->code_signature.present) linkedit(document, img, c->offset, &img->code_signature);
-                note_end(img, img->code_signature.dataoff, img->code_signature.datasize);
-                break;
-            case XX_MACHO_LOAD_DYLD_CHAINED_FIXUPS:
-                if (!img->chained_fixups.present) linkedit(document, img, c->offset, &img->chained_fixups);
-                note_end(img, img->chained_fixups.dataoff, img->chained_fixups.datasize);
-                break;
-            case XX_MACHO_LOAD_DYLD_EXPORTS_TRIE:
-                if (!img->exports_trie.present) linkedit(document, img, c->offset, &img->exports_trie);
-                note_end(img, img->exports_trie.dataoff, img->exports_trie.datasize);
-                break;
+#define LINKEDIT(command_name, member) case command_name: \
+                if (!img->member.present) linkedit(c, &img->member); \
+                note_end(img, img->member.dataoff, img->member.datasize); break
+            LINKEDIT(XX_MACHO_LOAD_FUNCTION_STARTS, function_starts);
+            LINKEDIT(XX_MACHO_LOAD_DATA_IN_CODE, data_in_code);
+            LINKEDIT(XX_MACHO_LOAD_CODE_SIGNATURE, code_signature);
+            LINKEDIT(XX_MACHO_LOAD_DYLD_CHAINED_FIXUPS, chained_fixups);
+            LINKEDIT(XX_MACHO_LOAD_DYLD_EXPORTS_TRIE, exports_trie);
+#undef LINKEDIT
             case XX_MACHO_LOAD_MAIN:
-                if (!img->has_main && c->size >= 24 && img_read(document, img, c->offset, b, 24)) {
-                    img->has_main = 1;
-                    img->entryoff = get64(b + 8, img->big);
-                    img->stacksize = get64(b + 16, img->big);
+                if (!img->has_main) {
+                    img->has_main = 1; img->entryoff = c->data.main.entryoff; img->stacksize = c->data.main.stacksize;
                 }
                 break;
-            case XX_MACHO_LOAD_THREAD:
-            case XX_MACHO_LOAD_UNIXTHREAD:
-                if (img->entry == XXFV_NO_ADDRESS && !img->has_main) {
-                    uint64_t pc = thread_pc(document, img, c);
-                    if (pc) img->entry = pc;
-                }
+            case XX_MACHO_LOAD_THREAD: case XX_MACHO_LOAD_UNIXTHREAD:
+                if (img->entry == XXFV_NO_ADDRESS && !img->has_main && c->data.thread.has_entry) img->entry = c->data.thread.entry_address;
                 break;
             case XX_MACHO_LOAD_UUID:
-                if (!img->has_uuid && c->size >= 24 && img_read(document, img, c->offset + 8, img->uuid, 16)) img->has_uuid = 1;
+                if (!img->has_uuid) { img->has_uuid = 1; memcpy(img->uuid, c->data.uuid.bytes, sizeof(img->uuid)); }
                 break;
-            case XX_MACHO_LOAD_VERSION_MIN_MACOSX:
-            case XX_MACHO_LOAD_VERSION_MIN_IPHONEOS:
-            case XX_MACHO_LOAD_VERSION_MIN_TVOS:
-            case XX_MACHO_LOAD_VERSION_MIN_WATCHOS:
-                if (!img->version_text[0] && c->size >= 16 && img_read(document, img, c->offset, b, 16)) {
-                    char v[24], s[24];
-                    version_text(get32(b + 8, img->big), v, sizeof(v));
-                    version_text(get32(b + 12, img->big), s, sizeof(s));
+            case XX_MACHO_LOAD_VERSION_MIN_MACOSX: case XX_MACHO_LOAD_VERSION_MIN_IPHONEOS:
+            case XX_MACHO_LOAD_VERSION_MIN_TVOS: case XX_MACHO_LOAD_VERSION_MIN_WATCHOS:
+                if (!img->version_text[0]) {
+                    char v[24], sdk[24];
+                    version_text(c->data.version_min.version, v, sizeof(v)); version_text(c->data.version_min.sdk, sdk, sizeof(sdk));
                     snprintf(img->version_text, sizeof(img->version_text), "%s %s (SDK %s)",
-                             c->cmd == XX_MACHO_LOAD_VERSION_MIN_MACOSX     ? "macOS"
-                             : c->cmd == XX_MACHO_LOAD_VERSION_MIN_IPHONEOS ? "iOS"
-                             : c->cmd == XX_MACHO_LOAD_VERSION_MIN_TVOS     ? "tvOS"
-                                                                            : "watchOS",
-                             v, s);
+                             c->cmd == XX_MACHO_LOAD_VERSION_MIN_MACOSX ? "macOS" : c->cmd == XX_MACHO_LOAD_VERSION_MIN_IPHONEOS ? "iOS" :
+                             c->cmd == XX_MACHO_LOAD_VERSION_MIN_TVOS ? "tvOS" : "watchOS", v, sdk);
                 }
                 break;
             case XX_MACHO_LOAD_BUILD_VERSION:
-                if (!img->build_text[0] && c->size >= 24 && img_read(document, img, c->offset, b, 24)) {
-                    char v[24], s[24];
-                    uint32_t platform = get32(b + 8, img->big);
-                    version_text(get32(b + 12, img->big), v, sizeof(v));
-                    version_text(get32(b + 16, img->big), s, sizeof(s));
-                    snprintf(img->build_text, sizeof(img->build_text), "%s %s (SDK %s), %u tools", platform_name(platform), v, s, (unsigned)get32(b + 20, img->big));
+                if (!img->build_text[0]) {
+                    char v[24], sdk[24];
+                    version_text(c->data.build_version.minos, v, sizeof(v)); version_text(c->data.build_version.sdk, sdk, sizeof(sdk));
+                    snprintf(img->build_text, sizeof(img->build_text), "%s %s (SDK %s), %u tools", platform_name(c->data.build_version.platform), v, sdk,
+                             (unsigned)c->data.build_version.ntools);
                 }
                 break;
             case XX_MACHO_LOAD_SOURCE_VERSION:
-                if (!img->source_text[0] && c->size >= 16 && img_read(document, img, c->offset, b, 16)) {
-                    uint64_t v = get64(b + 8, img->big);
+                if (!img->source_text[0]) {
+                    uint64_t v = c->data.source_version.version;
                     snprintf(img->source_text, sizeof(img->source_text), "%u.%u.%u.%u.%u", (unsigned)(v >> 40), (unsigned)((v >> 30) & 0x3FF),
                              (unsigned)((v >> 20) & 0x3FF), (unsigned)((v >> 10) & 0x3FF), (unsigned)(v & 0x3FF));
                 }
                 break;
-            case XX_MACHO_LOAD_DYLIB:
-            case XX_MACHO_LOAD_WEAK_DYLIB:
-            case XX_MACHO_LOAD_REEXPORT_DYLIB:
-            case XX_MACHO_LOAD_LAZY_DYLIB:
-            case XX_MACHO_LOAD_UPWARD_DYLIB: ++img->library_count; break;
             default: break;
         }
     }
@@ -1191,7 +1085,7 @@ static xxfv_status slice_struct_fill(xxfv_document *document, mimage *img, size_
 
 /* ------------------------------------------------------------- provider */
 
-static int macho_detect(xxfv_document *document)
+static int macho_detect_strict(xxfv_document *document)
 {
     uint8_t m[8];
     int64_t size = xxfv_document_size(document);
@@ -1236,17 +1130,29 @@ static int macho_detect(xxfv_document *document)
     }
 }
 
+/* Tolerant library probes retain sane damaged headers and cut fat tables. */
+static int macho_detect(xxfv_document *document)
+{
+    int score = macho_detect_strict(document);
+    if (score) return score;
+    if (xx_macho_fast_detect(xxfv_document_device(document), 0, false) ||
+        xx_machofat_detect(xxfv_document_device(document), 0) == XX_FILE_TYPE_MACHOFAT) return 60;
+    return 0;
+}
+
 static int first_slice(xxfv_document *document, int64_t *offset, int64_t *length)
 {
-    uint8_t m[8], e[32];
-    int fat64;
-    if (!xxfv_read(document, 0, m, 8) || m[0] != 0xCA || m[1] != 0xFE || m[2] != 0xBA) return 0;
-    fat64 = m[3] == 0xBF;
-    if (!xxfv_read(document, 8, e, fat64 ? 32 : 20)) return 0;
-    *offset = fat64 ? (int64_t)get64(e + 8, 1) : (int64_t)get32(e + 8, 1);
-    *length = fat64 ? (int64_t)get64(e + 16, 1) : (int64_t)get32(e + 12, 1);
+    xx_machofat fat;
+    xx_machofat_arch arch;
+    int found;
+    xx_machofat_init(&fat, xxfv_document_device(document), 0);
+    found = xx_machofat_get_arch(&fat.format, 0, &arch, NULL);
+    xx_machofat_destroy(&fat);
+    if (!found || arch.offset > INT64_MAX || arch.size > INT64_MAX) return 0;
+    *offset = (int64_t)arch.offset;
+    *length = (int64_t)arch.size;
     if (*offset <= 0 || *offset >= xxfv_document_size(document)) return 0;
-    if (*length < 0 || *length > xxfv_document_size(document) - *offset) *length = xxfv_document_size(document) - *offset;
+    if (*length > xxfv_document_size(document) - *offset) *length = xxfv_document_size(document) - *offset;
     return 1;
 }
 
@@ -1286,59 +1192,53 @@ static xxfv_status macho_open(xxfv_document *document, void **out)
     if (!xxfv_read(document, 0, m, size < 8 ? (size_t)(size > 0 ? size : 0) : 8)) memset(m, 0, sizeof(m));
     if ((m[0] == 0xCA && m[1] == 0xFE && m[2] == 0xBA && (m[3] == 0xBE || m[3] == 0xBF)) ||
         (m[3] == 0xCA && m[2] == 0xFE && m[1] == 0xBA && (m[0] == 0xBE || m[0] == 0xBF))) {
-        int le = m[0] != 0xCA;
-        uint32_t i, entry;
+        xx_machofat fat;
+        xx_machofat_header header;
+        uint32_t i;
+        xx_machofat_init(&fat, xxfv_document_device(document), 0);
+        if (!xx_machofat_get_header(&fat.format, &header, NULL)) {
+            xx_machofat_destroy(&fat);
+            macho_close(state);
+            return XXFV_UNSUPPORTED;
+        }
         state->fat = 1;
-        state->fat_le = le;
-        state->fat64 = le ? m[0] == 0xBF : m[3] == 0xBF;
-        state->nfat = get32(m + 4, !le);
-        entry = state->fat64 ? 32u : 20u;
+        state->fat_le = !header.big_endian;
+        state->fat64 = header.is_64;
+        state->nfat = header.nfat_arch;
         state->arch_count = state->nfat > MACHO_MAX_SLICES ? MACHO_MAX_SLICES : state->nfat;
         state->archs = (march *)calloc(state->arch_count ? state->arch_count : 1, sizeof(march));
         state->images = (mimage *)calloc(state->arch_count ? state->arch_count : 1, sizeof(mimage));
         if (!state->archs || !state->images) {
+            xx_machofat_destroy(&fat);
             macho_close(state);
             return XXFV_NO_MEMORY;
         }
         for (i = 0; i < state->arch_count; ++i) {
-            uint8_t e[32];
+            xx_machofat_arch arch;
             march *a = &state->archs[i];
             a->image = -1;
-            if (!xxfv_read(document, 8 + (int64_t)i * entry, e, entry)) {
-                state->arch_count = i;
-                break;
-            }
-            a->cputype = get32(e, !le);
-            a->cpusubtype = get32(e + 4, !le);
-            if (state->fat64) {
-                a->offset = get64(e + 8, !le);
-                a->size = get64(e + 16, !le);
-                a->align = get32(e + 24, !le);
-                a->reserved = get32(e + 28, !le);
-            } else {
-                a->offset = get32(e + 8, !le);
-                a->size = get32(e + 12, !le);
-                a->align = get32(e + 16, !le);
-            }
+            if (!xx_machofat_get_arch(&fat.format, i, &arch, NULL)) { state->arch_count = i; break; }
+            a->cputype = arch.cpu_type; a->cpusubtype = arch.cpu_subtype;
+            a->offset = arch.offset; a->size = arch.size; a->align = arch.align; a->reserved = arch.reserved;
             if (a->offset < (uint64_t)size && a->size &&
                 thin_header_ok(document, (int64_t)a->offset, (int64_t)(a->size <= (uint64_t)size - a->offset ? a->size : (uint64_t)size - a->offset))) {
                 mimage *img = &state->images[state->image_count];
                 img->base = (int64_t)a->offset;
-                /* a slice cut by the end of the file keeps what is there */
                 img->size = (int64_t)(a->size <= (uint64_t)size - a->offset ? a->size : (uint64_t)size - a->offset);
-                img->sub = xx_io_sub_open_ro(xxfv_document_device(document), img->base, img->size);
-                if (img->sub) {
-                    img->reader = xx_macho_create(img->sub, 0);
-                    if (img->reader && !xx_format_handle_base_info(xx_macho_to_format(img->reader), NULL)) {
-                        xx_macho_free(img->reader);
-                        img->reader = NULL;
-                    }
+                img->reader = xx_machofat_open_slice(&fat.format, i, &img->sub, NULL);
+                /* A damaged slice still shows the bounded bytes that remain. */
+                if (!img->reader) {
+                    img->sub = xx_io_sub_open_ro(xxfv_document_device(document), img->base, img->size);
+                    if (img->sub) img->reader = xx_macho_create(img->sub, 0);
+                    if (img->reader) (void)xx_format_handle_base_info(xx_macho_to_format(img->reader), NULL);
                 }
+                if (!img->reader) { image_free(img); status = XXFV_NO_MEMORY; break; }
                 status = image_parse(document, img);
-                if (status != XXFV_OK) break;
+                if (status != XXFV_OK) { image_free(img); break; }
                 a->image = (int)state->image_count++;
             }
         }
+        xx_machofat_destroy(&fat);
     } else {
         state->images = (mimage *)calloc(1, sizeof(mimage));
         if (!state->images) {
@@ -1348,6 +1248,14 @@ static xxfv_status macho_open(xxfv_document *document, void **out)
         state->image_count = 1;
         state->images[0].base = 0;
         state->images[0].size = size;
+        {
+            Abstractformat *reader = xxfv_document_reader(document);
+            if (!reader || reader->check_is_valid != xx_macho_check_is_valid) {
+                state->images[0].reader = xx_macho_create(xxfv_document_device(document), 0);
+                if (!state->images[0].reader) { macho_close(state); return XXFV_NO_MEMORY; }
+                (void)xx_format_handle_base_info(xx_macho_to_format(state->images[0].reader), NULL);
+            }
+        }
         status = image_parse(document, &state->images[0]);
     }
     if (status != XXFV_OK) {
@@ -1376,25 +1284,21 @@ static xxfv_status macho_open(xxfv_document *document, void **out)
 
 static const char *command_detail(xxfv_document *document, mimage *img, const mcommand *c, char *out, size_t size)
 {
+    const xx_macho_load_command *decoded = &c->decoded;
+    (void)document; (void)img;
     out[0] = 0;
+    if (!decoded->typed) return out;
     if (c->cmd == XX_MACHO_LOAD_SEGMENT || c->cmd == XX_MACHO_LOAD_SEGMENT_64) {
-        uint8_t b[16];
-        if (img_read(document, img, c->offset + 8, b, 16)) copy_name(out, b, size - 1 < 16 ? size - 1 : 16);
-    } else if (c->cmd == XX_MACHO_LOAD_DYLIB || c->cmd == XX_MACHO_LOAD_ID_DYLIB || c->cmd == XX_MACHO_LOAD_WEAK_DYLIB || c->cmd == XX_MACHO_LOAD_REEXPORT_DYLIB ||
-               c->cmd == XX_MACHO_LOAD_LAZY_DYLIB || c->cmd == XX_MACHO_LOAD_UPWARD_DYLIB || c->cmd == XX_MACHO_LOAD_DYLINKER || c->cmd == XX_MACHO_LOAD_ID_DYLINKER ||
-               c->cmd == XX_MACHO_LOAD_RPATH) {
-        uint32_t name_offset;
-        uint8_t b[256];
-        size_t length;
-        if (!img_u32(document, img, c->offset + 8, &name_offset) || name_offset < 12 || name_offset >= c->size) return out;
-        length = c->size - name_offset < sizeof(b) - 1 ? c->size - name_offset : sizeof(b) - 1;
-        if (!img_read(document, img, c->offset + name_offset, b, length)) return out;
-        b[length] = 0;
-        {
-            const char *text = (const char *)b, *slash = strrchr(text, '/');
-            if (c->cmd != XX_MACHO_LOAD_RPATH && slash && slash[1]) text = slash + 1;
-            copy_name(out, (const uint8_t *)text, strlen(text) < size - 1 ? strlen(text) : size - 1);
-        }
+        copy_name(out, (const uint8_t *)decoded->data.segment.name, size - 1 < 16 ? size - 1 : 16);
+    } else if (c->text[0] && (c->cmd == XX_MACHO_LOAD_DYLIB || c->cmd == XX_MACHO_LOAD_ID_DYLIB || c->cmd == XX_MACHO_LOAD_WEAK_DYLIB ||
+               c->cmd == XX_MACHO_LOAD_REEXPORT_DYLIB || c->cmd == XX_MACHO_LOAD_LAZY_DYLIB || c->cmd == XX_MACHO_LOAD_UPWARD_DYLIB ||
+               c->cmd == XX_MACHO_LOAD_DYLINKER || c->cmd == XX_MACHO_LOAD_ID_DYLINKER || c->cmd == XX_MACHO_LOAD_RPATH)) {
+        char prefix[256];
+        const char *text, *slash;
+        snprintf(prefix, sizeof(prefix), "%.255s", c->text);
+        text = prefix; slash = strrchr(text, '/');
+        if (c->cmd != XX_MACHO_LOAD_RPATH && slash && slash[1]) text = slash + 1;
+        copy_name(out, (const uint8_t *)text, strlen(text) < size - 1 ? strlen(text) : size - 1);
     }
     return out;
 }
@@ -1449,9 +1353,11 @@ static xxfv_status expand_commands(xxfv_document *document, macho_state *state, 
         {
             char title[96];
             if ((id == XX_MACHO_DATA_STRUCT_SECTION || id == XX_MACHO_DATA_STRUCT_SECTION_64)) {
-                uint8_t b[16];
-                char sect[17] = "";
-                if (img_read(document, img, rel, b, 16)) copy_name(sect, b, 16);
+                uint32_t section_index;
+                const char *sect = "";
+                for (section_index = 0; section_index < img->section_count; ++section_index) {
+                    if (img->sections[section_index].header == rel) { sect = img->sections[section_index].sectname; break; }
+                }
                 snprintf(title, sizeof(title), "%s %s", name, sect);
             } else snprintf(title, sizeof(title), "%s", name);
             if (add(document, ids[lo], title, XXFV_VIEW_STRUCT, P_STRUCT, KEY(image, id, rel), img_range(img, rel, size, XXFV_NO_ADDRESS)) == XXFV_NO_NODE) {
@@ -1588,6 +1494,8 @@ static xxfv_status build_image(xxfv_document *document, macho_state *state, size
                    img_range(img, img->chained_fixups.dataoff, img->chained_fixups.datasize, XXFV_NO_ADDRESS));
         if (node == XXFV_NO_NODE) return XXFV_NO_MEMORY;
         ADD(node, "Imports", XXFV_VIEW_TABLE, P_CHAINED_IMPORTS, 0, img_range(img, img->chained_fixups.dataoff, img->chained_fixups.datasize, XXFV_NO_ADDRESS));
+        ADD(node, "Starts", XXFV_VIEW_TABLE, P_CHAINED_STARTS, 0, img_range(img, img->chained_fixups.dataoff, img->chained_fixups.datasize, XXFV_NO_ADDRESS));
+        ADD(node, "Fixups", XXFV_VIEW_TABLE, P_CHAINED_FIXUPS, 0, img_range(img, img->chained_fixups.dataoff, img->chained_fixups.datasize, XXFV_NO_ADDRESS));
     }
     if (img->has_symtab) {
         if (img->nsyms) {
@@ -1849,337 +1757,137 @@ static xxfv_status fill_libraries(xxfv_document *document, mimage *img, xxfv_con
 {
     static const char *const titles[] = {"Command", "Name", "Timestamp", "Current version", "Compatibility version"};
     uint32_t i;
+    (void)document;
     if (!xxfv_content_columns(content, XXFV_VIEW_TABLE, 5, titles)) return XXFV_NO_MEMORY;
     for (i = 0; i < img->command_count; ++i) {
         const mcommand *c = &img->commands[i];
-        uint8_t b[24], name[1024];
+        const xx_macho_load_command *decoded = &c->decoded;
         char text[1024], stamp[16], current[24], compat[24];
         const char *cells[5];
-        uint32_t name_offset;
-        size_t length;
         if (c->cmd != XX_MACHO_LOAD_DYLIB && c->cmd != XX_MACHO_LOAD_ID_DYLIB && c->cmd != XX_MACHO_LOAD_WEAK_DYLIB && c->cmd != XX_MACHO_LOAD_REEXPORT_DYLIB &&
-            c->cmd != XX_MACHO_LOAD_LAZY_DYLIB && c->cmd != XX_MACHO_LOAD_UPWARD_DYLIB)
-            continue;
-        if (c->size < 24 || !img_read(document, img, c->offset, b, 24)) continue;
-        name_offset = get32(b + 8, img->big);
-        text[0] = 0;
-        if (name_offset >= 24 && name_offset < c->size) {
-            length = c->size - name_offset < sizeof(name) - 1 ? c->size - name_offset : sizeof(name) - 1;
-            if (img_read(document, img, c->offset + name_offset, name, length)) {
-                name[length] = 0;
-                copy_name(text, name, strlen((const char *)name));
-            }
-        }
-        snprintf(stamp, sizeof(stamp), "%u", (unsigned)get32(b + 12, img->big));
-        version_text(get32(b + 16, img->big), current, sizeof(current));
-        version_text(get32(b + 20, img->big), compat, sizeof(compat));
-        cells[0] = command_name(c->cmd);
-        cells[1] = text;
-        cells[2] = stamp;
-        cells[3] = current;
-        cells[4] = compat;
+            c->cmd != XX_MACHO_LOAD_LAZY_DYLIB && c->cmd != XX_MACHO_LOAD_UPWARD_DYLIB) continue;
+        if (!decoded->typed) continue;
+        copy_name(text, (const uint8_t *)c->text, strlen(c->text));
+        snprintf(stamp, sizeof(stamp), "%u", (unsigned)decoded->data.dylib.timestamp);
+        version_text(decoded->data.dylib.current_version, current, sizeof(current));
+        version_text(decoded->data.dylib.compatibility_version, compat, sizeof(compat));
+        cells[0] = command_name(c->cmd); cells[1] = text; cells[2] = stamp; cells[3] = current; cells[4] = compat;
         if (row(content, cells, img_range(img, c->offset, c->size, XXFV_NO_ADDRESS)) == SIZE_MAX) return XXFV_NO_MEMORY;
     }
     return XXFV_OK;
 }
 
 /* Rebase and bind opcode streams (dyld info). */
+static xx_macho_record_state *records_at(xxfv_document *document, mimage *img, const xxfv_node *node, xx_macho_record_kind_t kind)
+{
+    if (node->range.offset < img->base || node->range.size < 0) return NULL;
+    return xx_macho_create_records_reading_at(image_reader(document, img), kind, (uint64_t)(node->range.offset - img->base), (uint64_t)node->range.size, NULL);
+}
+
 static xxfv_status fill_opcodes(xxfv_document *document, mimage *img, const xxfv_node *node, int bind, int lazy, xxfv_content *content)
 {
     static const char *const titles[] = {"Offset", "Opcode", "Immediate", "Operand", "Segment", "Address", "Symbol", "Library"};
-    static const char *const rebase_names[16] = {"REBASE_OPCODE_DONE",
-                                                 "REBASE_OPCODE_SET_TYPE_IMM",
-                                                 "REBASE_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB",
-                                                 "REBASE_OPCODE_ADD_ADDR_ULEB",
-                                                 "REBASE_OPCODE_ADD_ADDR_IMM_SCALED",
-                                                 "REBASE_OPCODE_DO_REBASE_IMM_TIMES",
-                                                 "REBASE_OPCODE_DO_REBASE_ULEB_TIMES",
-                                                 "REBASE_OPCODE_DO_REBASE_ADD_ADDR_ULEB",
-                                                 "REBASE_OPCODE_DO_REBASE_ULEB_TIMES_SKIPPING_ULEB",
-                                                 "?", "?", "?", "?", "?", "?", "?"};
-    static const char *const bind_names[16] = {"BIND_OPCODE_DONE",
-                                               "BIND_OPCODE_SET_DYLIB_ORDINAL_IMM",
-                                               "BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB",
-                                               "BIND_OPCODE_SET_DYLIB_SPECIAL_IMM",
-                                               "BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM",
-                                               "BIND_OPCODE_SET_TYPE_IMM",
-                                               "BIND_OPCODE_SET_ADDEND_SLEB",
-                                               "BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB",
-                                               "BIND_OPCODE_ADD_ADDR_ULEB",
-                                               "BIND_OPCODE_DO_BIND",
-                                               "BIND_OPCODE_DO_BIND_ADD_ADDR_ULEB",
-                                               "BIND_OPCODE_DO_BIND_ADD_ADDR_IMM_SCALED",
-                                               "BIND_OPCODE_DO_BIND_ULEB_TIMES_SKIPPING_ULEB",
-                                               "BIND_OPCODE_THREADED",
-                                               "?",
-                                               "?"};
-    size_t size = 0, position = 0, rows = 0;
-    int cut = 0, truncated = 0;
-    int64_t rel = node->range.offset - img->base;
-    uint8_t *data;
-    uint32_t segment = 0;
-    uint64_t seg_offset = 0, pointer = img->is64 ? 8 : 4;
-    int64_t ordinal = 0;
-    char symbol[256] = "";
+    static const char *const rebase_names[16] = {"REBASE_OPCODE_DONE", "REBASE_OPCODE_SET_TYPE_IMM", "REBASE_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB",
+        "REBASE_OPCODE_ADD_ADDR_ULEB", "REBASE_OPCODE_ADD_ADDR_IMM_SCALED", "REBASE_OPCODE_DO_REBASE_IMM_TIMES", "REBASE_OPCODE_DO_REBASE_ULEB_TIMES",
+        "REBASE_OPCODE_DO_REBASE_ADD_ADDR_ULEB", "REBASE_OPCODE_DO_REBASE_ULEB_TIMES_SKIPPING_ULEB", "?", "?", "?", "?", "?", "?", "?"};
+    static const char *const bind_names[16] = {"BIND_OPCODE_DONE", "BIND_OPCODE_SET_DYLIB_ORDINAL_IMM", "BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB",
+        "BIND_OPCODE_SET_DYLIB_SPECIAL_IMM", "BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM", "BIND_OPCODE_SET_TYPE_IMM", "BIND_OPCODE_SET_ADDEND_SLEB",
+        "BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB", "BIND_OPCODE_ADD_ADDR_ULEB", "BIND_OPCODE_DO_BIND", "BIND_OPCODE_DO_BIND_ADD_ADDR_ULEB",
+        "BIND_OPCODE_DO_BIND_ADD_ADDR_IMM_SCALED", "BIND_OPCODE_DO_BIND_ULEB_TIMES_SKIPPING_ULEB", "BIND_OPCODE_THREADED", "?", "?"};
+    Abstractformat *reader = image_reader(document, img);
+    xx_macho_record_kind_t kind = !bind ? XX_MACHO_RECORD_REBASE_OPCODE : lazy ? XX_MACHO_RECORD_LAZY_BIND_OPCODE :
+        node->tag == P_WEAK_BIND ? XX_MACHO_RECORD_WEAK_BIND_OPCODE : XX_MACHO_RECORD_BIND_OPCODE;
+    xx_macho_record_state *state;
+    const xx_macho_record *record;
+    size_t rows = 0;
+    xxfv_status status = XXFV_OK;
     if (!xxfv_content_columns(content, XXFV_VIEW_TABLE, 8, titles)) return XXFV_NO_MEMORY;
-    if (node->range.offset < 0) return XXFV_OK;
-    data = img_payload(document, img, rel, (uint64_t)node->range.size, &size, &cut);
-    if (!data) return XXFV_OK;
-    while (position < size && rows < MACHO_ROW_LIMIT) {
-        size_t start = position;
-        uint8_t byte = data[position++], opcode = byte & 0xF0, imm = byte & 0x0F;
-        char at[24], immediate[16], operand[64] = "", seg[24] = "", address[24] = "", library[16] = "";
+    state = records_at(document, img, node, kind);
+    if (!state) return node->range.offset < img->base || node->range.size < 0 ? XXFV_OK : XXFV_NO_MEMORY;
+    while (rows < MACHO_ROW_LIMIT && (record = xx_macho_get_current_record(reader, state)) != NULL) {
+        const xx_macho_dyld_record *d = &record->dyld;
+        char at[24], immediate[16], operand[64] = "", seg[24] = "", address[24] = "", library[16] = "", symbol[256];
         const char *cells[8];
-        int action = 0, done = 0;
-        uint64_t a = 0, b = 0;
-        int64_t s = 0;
-        int ok = 1;
-        snprintf(at, sizeof(at), "0x%llX", (unsigned long long)(node->range.offset + (int64_t)start));
-        snprintf(immediate, sizeof(immediate), "0x%X", (unsigned)imm);
+        uint8_t opcode = d->opcode;
+        snprintf(at, sizeof(at), "0x%llX", (unsigned long long)(img->base + (int64_t)d->file_offset));
+        snprintf(immediate, sizeof(immediate), "0x%X", (unsigned)d->immediate);
+        snprintf(symbol, sizeof(symbol), "%.255s", d->symbol ? d->symbol : "");
         if (!bind) {
             switch (opcode) {
-                case 0x00: done = 1; break;
-                case 0x10: break;
-                case 0x20:
-                    segment = imm;
-                    ok = read_uleb(data, size, &position, &seg_offset);
-                    snprintf(operand, sizeof(operand), "0x%llX", (unsigned long long)seg_offset);
-                    break;
-                case 0x30:
-                    ok = read_uleb(data, size, &position, &a);
-                    seg_offset += a;
-                    snprintf(operand, sizeof(operand), "0x%llX", (unsigned long long)a);
-                    break;
-                case 0x40: seg_offset += (uint64_t)imm * pointer; break;
-                case 0x50: action = 1; break;
-                case 0x60:
-                    ok = read_uleb(data, size, &position, &a);
-                    action = 1;
-                    snprintf(operand, sizeof(operand), "%llu times", (unsigned long long)a);
-                    break;
-                case 0x70:
-                    ok = read_uleb(data, size, &position, &a);
-                    action = 1;
-                    snprintf(operand, sizeof(operand), "0x%llX", (unsigned long long)a);
-                    break;
-                case 0x80:
-                    ok = read_uleb(data, size, &position, &a) && read_uleb(data, size, &position, &b);
-                    action = 1;
-                    snprintf(operand, sizeof(operand), "%llu times, skip 0x%llX", (unsigned long long)a, (unsigned long long)b);
-                    break;
-                default: ok = 0; break;
+                case 0x20: snprintf(operand, sizeof(operand), "0x%llX", (unsigned long long)d->segment_offset); break;
+                case 0x30: case 0x70: snprintf(operand, sizeof(operand), "0x%llX", (unsigned long long)d->operand_a); break;
+                case 0x60: snprintf(operand, sizeof(operand), "%llu times", (unsigned long long)d->operand_a); break;
+                case 0x80: snprintf(operand, sizeof(operand), "%llu times, skip 0x%llX", (unsigned long long)d->operand_a, (unsigned long long)d->operand_b); break;
+                default: break;
             }
         } else {
             switch (opcode) {
-                case 0x00: done = !lazy; break;
-                case 0x10: ordinal = imm; break;
-                case 0x20:
-                    ok = read_uleb(data, size, &position, &a);
-                    ordinal = (int64_t)a;
-                    snprintf(operand, sizeof(operand), "%llu", (unsigned long long)a);
-                    break;
-                case 0x30: ordinal = imm ? (int64_t)(int8_t)(0xF0 | imm) : 0; break;
-                case 0x40: {
-                    size_t n = 0;
-                    while (position < size && data[position] && n + 1 < sizeof(symbol)) symbol[n++] = (char)data[position++];
-                    symbol[n] = 0;
-                    while (position < size && data[position]) ++position;
-                    if (position < size) ++position;
-                    else ok = 0;
-                    snprintf(operand, sizeof(operand), "%.60s", symbol);
-                    break;
-                }
-                case 0x50: break;
-                case 0x60:
-                    ok = read_sleb(data, size, &position, &s);
-                    snprintf(operand, sizeof(operand), "%lld", (long long)s);
-                    break;
-                case 0x70:
-                    segment = imm;
-                    ok = read_uleb(data, size, &position, &seg_offset);
-                    snprintf(operand, sizeof(operand), "0x%llX", (unsigned long long)seg_offset);
-                    break;
-                case 0x80:
-                    ok = read_uleb(data, size, &position, &a);
-                    seg_offset += a;
-                    snprintf(operand, sizeof(operand), "0x%llX", (unsigned long long)a);
-                    break;
-                case 0x90: action = 1; break;
-                case 0xA0:
-                    ok = read_uleb(data, size, &position, &a);
-                    action = 1;
-                    snprintf(operand, sizeof(operand), "0x%llX", (unsigned long long)a);
-                    break;
-                case 0xB0: action = 1; break;
-                case 0xC0:
-                    ok = read_uleb(data, size, &position, &a) && read_uleb(data, size, &position, &b);
-                    action = 1;
-                    snprintf(operand, sizeof(operand), "%llu times, skip 0x%llX", (unsigned long long)a, (unsigned long long)b);
-                    break;
+                case 0x20: snprintf(operand, sizeof(operand), "%llu", (unsigned long long)d->operand_a); break;
+                case 0x40: snprintf(operand, sizeof(operand), "%.60s", symbol); break;
+                case 0x60: snprintf(operand, sizeof(operand), "%lld", (long long)d->signed_operand); break;
+                case 0x70: snprintf(operand, sizeof(operand), "0x%llX", (unsigned long long)d->segment_offset); break;
+                case 0x80: case 0xA0: snprintf(operand, sizeof(operand), "0x%llX", (unsigned long long)d->operand_a); break;
+                case 0xC0: snprintf(operand, sizeof(operand), "%llu times, skip 0x%llX", (unsigned long long)d->operand_a, (unsigned long long)d->operand_b); break;
                 case 0xD0:
-                    if (imm == 0) {
-                        ok = read_uleb(data, size, &position, &a);
-                        snprintf(operand, sizeof(operand), "ordinal table size %llu", (unsigned long long)a);
-                    }
+                    if (!d->immediate) snprintf(operand, sizeof(operand), "ordinal table size %llu", (unsigned long long)d->operand_a);
                     break;
-                default: ok = 0; break;
+                default: break;
             }
         }
-        if (action) {
-            if (segment < img->segment_count) {
-                snprintf(seg, sizeof(seg), "%s", img->segments[segment].name);
-                snprintf(address, sizeof(address), "0x%llX", (unsigned long long)(img->segments[segment].vmaddr + seg_offset));
-            } else snprintf(seg, sizeof(seg), "#%u", (unsigned)segment);
-            if (bind) snprintf(library, sizeof(library), "%lld", (long long)ordinal);
+        if (d->action) {
+            if (d->segment_index < img->segment_count) {
+                snprintf(seg, sizeof(seg), "%s", img->segments[d->segment_index].name);
+                snprintf(address, sizeof(address), "0x%llX", (unsigned long long)(img->segments[d->segment_index].vmaddr + d->segment_offset));
+            } else snprintf(seg, sizeof(seg), "#%u", (unsigned)d->segment_index);
+            if (bind) snprintf(library, sizeof(library), "%lld", (long long)d->library_ordinal);
         }
-        cells[0] = at;
-        cells[1] = (bind ? bind_names : rebase_names)[opcode >> 4];
-        cells[2] = immediate;
-        cells[3] = operand;
-        cells[4] = seg;
-        cells[5] = address;
-        cells[6] = bind && action ? symbol : "";
-        cells[7] = library;
-        if (row(content, cells, xxfv_range_make(node->range.offset + (int64_t)start, (int64_t)(position - start), XXFV_NO_ADDRESS)) == SIZE_MAX) {
-            free(data);
-            return XXFV_NO_MEMORY;
-        }
+        cells[0] = at; cells[1] = (bind ? bind_names : rebase_names)[opcode >> 4]; cells[2] = immediate; cells[3] = operand;
+        cells[4] = seg; cells[5] = address; cells[6] = bind && d->action ? symbol : ""; cells[7] = library;
+        if (row(content, cells, img_range(img, (int64_t)d->file_offset, (int64_t)d->encoded_size, XXFV_NO_ADDRESS)) == SIZE_MAX) { status = XXFV_NO_MEMORY; break; }
         ++rows;
-        /* the address advances after the action */
-        if (action) {
-            if (!bind) {
-                if (opcode == 0x50) seg_offset += (uint64_t)imm * pointer;
-                else if (opcode == 0x60) seg_offset += a * pointer;
-                else if (opcode == 0x70) seg_offset += a + pointer;
-                else if (opcode == 0x80) seg_offset += a * (b + pointer);
-            } else {
-                if (opcode == 0x90) seg_offset += pointer;
-                else if (opcode == 0xA0) seg_offset += a + pointer;
-                else if (opcode == 0xB0) seg_offset += (uint64_t)imm * pointer + pointer;
-                else if (opcode == 0xC0) seg_offset += a * (b + pointer);
-            }
-        }
-        if (!ok) {
-            truncated = 1;
-            break;
-        }
-        if (done) break;
+        if (!xx_macho_record_move_to_next(reader, state, NULL)) break;
     }
     if (rows >= MACHO_ROW_LIMIT) xxfv_content_set_note(content, "first %u opcodes", MACHO_ROW_LIMIT);
-    else if (truncated) xxfv_content_set_note(content, "the opcode stream is damaged at row %zu", rows);
-    else if (cut) xxfv_content_set_note(content, "the stream is cut at the end of the file");
-    free(data);
-    return XXFV_OK;
+    else if (state->malformed || state->unsupported) xxfv_content_set_note(content, "the opcode stream is damaged at row %zu", rows);
+    else if (state->truncated) xxfv_content_set_note(content, "the stream is cut at the end of the file");
+    xx_macho_free_records_reading(reader, state);
+    return status;
 }
 
 /* The export trie: one row per terminal. */
 static xxfv_status fill_export_trie(xxfv_document *document, mimage *img, const xxfv_node *node, xxfv_content *content)
 {
     static const char *const titles[] = {"Name", "Flags", "Kind", "Address", "Other", "Terminal offset"};
-    size_t size = 0, visited = 0, rows = 0;
-    int cut = 0, damaged = 0;
-    uint8_t *data;
+    Abstractformat *reader = image_reader(document, img);
+    xx_macho_record_state *state;
+    const xx_macho_record *record;
+    size_t rows = 0;
+    xxfv_status status = XXFV_OK;
     if (!xxfv_content_columns(content, XXFV_VIEW_TABLE, 6, titles)) return XXFV_NO_MEMORY;
-    if (node->range.offset < 0) return XXFV_OK;
-    data = img_payload(document, img, node->range.offset - img->base, (uint64_t)node->range.size, &size, &cut);
-    if (!data) return XXFV_OK;
-    /* depth-first with an explicit stack of pending nodes and their names */
-    {
-        typedef struct pending {
-            size_t node;
-            size_t length;
-            char label[512];
-        } pending;
-        pending *work = (pending *)malloc(1024 * sizeof(pending));
-        size_t top = 0;
-        if (!work) {
-            free(data);
-            return XXFV_NO_MEMORY;
+    state = records_at(document, img, node, XX_MACHO_RECORD_EXPORT);
+    if (!state) return node->range.offset < img->base || node->range.size < 0 ? XXFV_OK : XXFV_NO_MEMORY;
+    while (rows < MACHO_ROW_LIMIT && (record = xx_macho_get_current_record(reader, state)) != NULL) {
+        const xx_macho_export_record *e = &record->export_record;
+        char flags[16], address[24] = "", other[300] = "", offset[24];
+        const char *cells[6], *kind;
+        if (e->flags & 8) snprintf(other, sizeof(other), "reexport of library %llu %.256s", (unsigned long long)e->reexport_ordinal, e->reexport_name ? e->reexport_name : "");
+        else {
+            snprintf(address, sizeof(address), "0x%llX", (unsigned long long)e->address);
+            if (e->flags & 0x10) snprintf(other, sizeof(other), "resolver 0x%llX", (unsigned long long)e->resolver_address);
         }
-        work[top].node = 0;
-        work[top].length = 0;
-        work[top].label[0] = 0;
-        ++top;
-        while (top && rows < MACHO_ROW_LIMIT && visited < 200000u) {
-            pending current = work[--top];
-            size_t position = current.node, terminal_start;
-            uint64_t terminal_size;
-            uint8_t children;
-            unsigned c;
-            ++visited;
-            if (position >= size || !read_uleb(data, size, &position, &terminal_size) || terminal_size > size - position) {
-                damaged = 1;
-                continue;
-            }
-            terminal_start = position;
-            if (terminal_size) {
-                uint64_t flags = 0, value = 0, other = 0;
-                char flag_text[16], address[24] = "", other_text[300] = "", offset[24];
-                const char *kind;
-                const char *cells[6];
-                size_t p = terminal_start, end = terminal_start + (size_t)terminal_size;
-                if (!read_uleb(data, end, &p, &flags)) damaged = 1;
-                if (flags & 0x08) { /* reexport */
-                    (void)read_uleb(data, end, &p, &value);
-                    snprintf(other_text, sizeof(other_text), "reexport of library %llu %.256s", (unsigned long long)value, p < end ? (const char *)data + p : "");
-                    other_text[sizeof(other_text) - 1] = 0;
-                } else {
-                    (void)read_uleb(data, end, &p, &value);
-                    snprintf(address, sizeof(address), "0x%llX", (unsigned long long)(img_text_base(img) + value));
-                    if ((flags & 0x10) && read_uleb(data, end, &p, &other)) snprintf(other_text, sizeof(other_text), "resolver 0x%llX", (unsigned long long)(img_text_base(img) + other));
-                }
-                kind = (flags & 3) == 0 ? "regular" : (flags & 3) == 1 ? "thread local" : (flags & 3) == 2 ? "absolute" : "?";
-                snprintf(flag_text, sizeof(flag_text), "0x%llX", (unsigned long long)flags);
-                snprintf(offset, sizeof(offset), "0x%llX", (unsigned long long)(node->range.offset + (int64_t)current.node));
-                cells[0] = current.label;
-                cells[1] = flag_text;
-                cells[2] = (flags & 4) ? "weak" : kind;
-                cells[3] = address;
-                cells[4] = other_text;
-                cells[5] = offset;
-                if (row(content, cells, xxfv_range_make(node->range.offset + (int64_t)terminal_start, (int64_t)terminal_size, XXFV_NO_ADDRESS)) == SIZE_MAX) {
-                    free(work);
-                    free(data);
-                    return XXFV_NO_MEMORY;
-                }
-                ++rows;
-            }
-            position = terminal_start + (size_t)terminal_size;
-            if (position >= size) continue;
-            children = data[position++];
-            for (c = 0; c < children; ++c) {
-                size_t start = position, length;
-                uint64_t child;
-                while (position < size && data[position]) ++position;
-                if (position >= size) {
-                    damaged = 1;
-                    break;
-                }
-                length = position - start;
-                ++position;
-                if (!read_uleb(data, size, &position, &child) || child >= size || child == 0) {
-                    damaged = 1;
-                    break;
-                }
-                if (top >= 1024 || current.length + length >= sizeof(work[0].label)) {
-                    damaged = 1;
-                    continue;
-                }
-                work[top].node = (size_t)child;
-                memcpy(work[top].label, current.label, current.length);
-                memcpy(work[top].label + current.length, data + start, length);
-                work[top].length = current.length + length;
-                work[top].label[work[top].length] = 0;
-                ++top;
-            }
-        }
-        free(work);
+        kind = (e->flags & 3) == 0 ? "regular" : (e->flags & 3) == 1 ? "thread local" : (e->flags & 3) == 2 ? "absolute" : "?";
+        snprintf(flags, sizeof(flags), "0x%llX", (unsigned long long)e->flags);
+        snprintf(offset, sizeof(offset), "0x%llX", (unsigned long long)(node->range.offset + (int64_t)e->node_offset));
+        cells[0] = e->name; cells[1] = flags; cells[2] = (e->flags & 4) ? "weak" : kind; cells[3] = address; cells[4] = other; cells[5] = offset;
+        if (row(content, cells, img_range(img, (int64_t)e->terminal_offset, (int64_t)e->terminal_size, XXFV_NO_ADDRESS)) == SIZE_MAX) { status = XXFV_NO_MEMORY; break; }
+        ++rows;
+        if (!xx_macho_record_move_to_next(reader, state, NULL)) break;
     }
     if (rows >= MACHO_ROW_LIMIT) xxfv_content_set_note(content, "first %u exports", MACHO_ROW_LIMIT);
-    else if (damaged) xxfv_content_set_note(content, "the trie is damaged; %zu exports read", rows);
-    else if (cut) xxfv_content_set_note(content, "the trie is cut at the end of the file");
-    free(data);
-    return XXFV_OK;
+    else if (state->malformed || state->capped) xxfv_content_set_note(content, "the trie is damaged; %zu exports read", rows);
+    else if (state->truncated) xxfv_content_set_note(content, "the trie is cut at the end of the file");
+    xx_macho_free_records_reading(reader, state);
+    return status;
 }
 
 static void nlist_type_text(uint8_t type, char *out, size_t size)
@@ -2273,255 +1981,201 @@ static xxfv_status fill_words(xxfv_document *document, mimage *img, const xxfv_n
 {
     static const char *const indirect_titles[] = {"#", "Offset", "Value", "Name", "Section"};
     static const char *const reference_titles[] = {"#", "Offset", "isym", "flags", "Name"};
-    uint32_t count, i;
+    Abstractformat *reader = image_reader(document, img);
+    xx_macho_record_state *state;
+    const xx_macho_record *record;
+    uint32_t count = node->range.offset < 0 ? 0 : (uint32_t)(node->range.size / 4), i = 0;
+    xxfv_status status = XXFV_OK;
     if (!xxfv_content_columns(content, XXFV_VIEW_TABLE, 5, indirect ? indirect_titles : reference_titles)) return XXFV_NO_MEMORY;
-    if (node->range.offset < 0) return XXFV_OK;
-    count = (uint32_t)(node->range.size / 4);
-    for (i = 0; i < count && i < MACHO_ROW_LIMIT; ++i) {
-        uint32_t value;
-        int64_t rel = node->range.offset - img->base + (int64_t)i * 4;
+    state = records_at(document, img, node, indirect ? XX_MACHO_RECORD_DYSYMTAB_INDIRECT_SYMBOL : XX_MACHO_RECORD_DYSYMTAB_REFERENCE);
+    if (!state) return node->range.offset < img->base || node->range.size < 0 ? XXFV_OK : XXFV_NO_MEMORY;
+    while (i < MACHO_ROW_LIMIT && (record = xx_macho_get_current_record(reader, state)) != NULL) {
+        const xx_macho_dysymtab_record *d = &record->dysymtab;
+        uint32_t value = d->raw;
         char number[16], offset[24], v[16], extra[32] = "", section[40] = "";
         const char *cells[5];
-        if (!img_u32(document, img, rel, &value)) break;
         snprintf(number, sizeof(number), "%u", (unsigned)i);
-        snprintf(offset, sizeof(offset), "0x%llX", (unsigned long long)(img->base + rel));
+        snprintf(offset, sizeof(offset), "0x%llX", (unsigned long long)(img->base + (int64_t)d->file_offset));
         if (indirect) {
             uint32_t k;
             snprintf(v, sizeof(v), "0x%X", (unsigned)value);
             for (k = 0; k < img->section_count; ++k) {
-                const msection *s = &img->sections[k];
-                uint32_t type = s->flags & 0xFF, stride = type == 8 ? s->reserved2 : (img->is64 ? 8u : 4u), entries;
+                const msection *sec = &img->sections[k];
+                uint32_t type = sec->flags & 0xFF, stride = type == 8 ? sec->reserved2 : (img->is64 ? 8u : 4u), entries;
                 if (type != 6 && type != 7 && type != 8 && type != 16 && type != 20) continue;
-                entries = stride ? (uint32_t)(s->size / stride) : 0;
-                if (i >= s->reserved1 && i - s->reserved1 < entries) {
-                    snprintf(section, sizeof(section), "%s,%s", s->segname, s->sectname);
-                    break;
-                }
+                entries = stride ? (uint32_t)(sec->size / stride) : 0;
+                if (i >= sec->reserved1 && i - sec->reserved1 < entries) { snprintf(section, sizeof(section), "%s,%s", sec->segname, sec->sectname); break; }
             }
             cells[2] = v;
-            cells[3] = value == 0x80000000u ? "INDIRECT_SYMBOL_LOCAL" : value == 0x40000000u ? "INDIRECT_SYMBOL_ABS" : value == 0xC0000000u ? "LOCAL|ABS"
-                                                                                                                                           : symbol_name(document, img, value);
+            cells[3] = value == 0x80000000u ? "INDIRECT_SYMBOL_LOCAL" : value == 0x40000000u ? "INDIRECT_SYMBOL_ABS" : value == 0xC0000000u ? "LOCAL|ABS" : symbol_name(document, img, value);
             cells[4] = section;
         } else {
-            uint32_t isym = img->big ? value >> 8 : value & 0xFFFFFF, flags = img->big ? value & 0xFF : value >> 24;
-            snprintf(v, sizeof(v), "%u", (unsigned)isym);
-            snprintf(extra, sizeof(extra), "0x%X", (unsigned)flags);
-            cells[2] = v;
-            cells[3] = extra;
-            cells[4] = symbol_name(document, img, isym);
+            snprintf(v, sizeof(v), "%u", (unsigned)d->symbol_index); snprintf(extra, sizeof(extra), "0x%X", (unsigned)d->flags);
+            cells[2] = v; cells[3] = extra; cells[4] = symbol_name(document, img, d->symbol_index);
         }
-        cells[0] = number;
-        cells[1] = offset;
-        if (row(content, cells, img_range(img, rel, 4, XXFV_NO_ADDRESS)) == SIZE_MAX) return XXFV_NO_MEMORY;
+        cells[0] = number; cells[1] = offset;
+        if (row(content, cells, img_range(img, (int64_t)d->file_offset, 4, XXFV_NO_ADDRESS)) == SIZE_MAX) { status = XXFV_NO_MEMORY; break; }
+        ++i;
+        if (!xx_macho_record_move_to_next(reader, state, NULL)) break;
     }
     if (count > MACHO_ROW_LIMIT) xxfv_content_set_note(content, "first %u of %u entries", MACHO_ROW_LIMIT, (unsigned)count);
-    return XXFV_OK;
+    xx_macho_free_records_reading(reader, state);
+    return status;
 }
 
 static xxfv_status fill_relocations(xxfv_document *document, mimage *img, const xxfv_node *node, xxfv_content *content)
 {
     static const char *const titles[] = {"#", "r_address", "Symbol/section", "pcrel", "length", "extern", "type", "Scattered", "Name"};
-    uint32_t count, i;
+    Abstractformat *reader = image_reader(document, img);
+    xx_macho_record_state *state;
+    const xx_macho_record *record;
+    uint32_t count = node->range.offset < 0 ? 0 : (uint32_t)(node->range.size / 8), i = 0;
+    xxfv_status status = XXFV_OK;
     if (!xxfv_content_columns(content, XXFV_VIEW_TABLE, 9, titles)) return XXFV_NO_MEMORY;
-    if (node->range.offset < 0) return XXFV_OK;
-    count = (uint32_t)(node->range.size / 8);
-    for (i = 0; i < count && i < MACHO_ROW_LIMIT; ++i) {
-        uint8_t b[8];
-        uint32_t address, info, symbolnum, pcrel, length, external, type;
-        int scattered;
-        int64_t rel = node->range.offset - img->base + (int64_t)i * 8;
-        char number[16], a[16], sym[16], p[4], l[4], e[4], t[8], value[24] = "";
-        const char *cells[9];
-        const char *name = "";
-        if (!img_read(document, img, rel, b, 8)) break;
-        address = get32(b, img->big);
-        info = get32(b + 4, img->big);
-        scattered = (address & 0x80000000u) && img->cputype != 0x01000007 && img->cputype != 0x0100000C;
-        if (scattered) {
-            pcrel = (address >> 30) & 1;
-            length = (address >> 28) & 3;
-            type = (address >> 24) & 15;
-            snprintf(a, sizeof(a), "0x%X", (unsigned)(address & 0xFFFFFF));
-            snprintf(value, sizeof(value), "value 0x%X", (unsigned)info);
-            snprintf(sym, sizeof(sym), "-");
-            external = 0;
+    state = records_at(document, img, node, node->tag == P_LOCREL ? XX_MACHO_RECORD_DYSYMTAB_LOCAL_RELOCATION : XX_MACHO_RECORD_DYSYMTAB_EXTERNAL_RELOCATION);
+    if (!state) return node->range.offset < img->base || node->range.size < 0 ? XXFV_OK : XXFV_NO_MEMORY;
+    while (i < MACHO_ROW_LIMIT && (record = xx_macho_get_current_record(reader, state)) != NULL) {
+        const xx_macho_dysymtab_record *d = &record->dysymtab;
+        char number[16], address[16], symbol[16], pc[4], length[4], external[4], type[8], value[24] = "";
+        const char *cells[9], *name = "";
+        snprintf(address, sizeof(address), "0x%X", (unsigned)d->relocation_address);
+        if (d->scattered) {
+            snprintf(value, sizeof(value), "value 0x%X", (unsigned)d->relocation_value); snprintf(symbol, sizeof(symbol), "-");
         } else {
-            if (img->big) {
-                symbolnum = info >> 8;
-                pcrel = (info >> 7) & 1;
-                length = (info >> 5) & 3;
-                external = (info >> 4) & 1;
-                type = info & 15;
-            } else {
-                symbolnum = info & 0xFFFFFF;
-                pcrel = (info >> 24) & 1;
-                length = (info >> 25) & 3;
-                external = (info >> 27) & 1;
-                type = info >> 28;
-            }
-            snprintf(a, sizeof(a), "0x%X", (unsigned)address);
-            snprintf(sym, sizeof(sym), "%u", (unsigned)symbolnum);
-            if (external) name = symbol_name(document, img, symbolnum);
-            else if (symbolnum >= 1 && symbolnum <= img->section_count) {
-                snprintf(value, sizeof(value), "%.10s,%.10s", img->sections[symbolnum - 1].segname, img->sections[symbolnum - 1].sectname);
-                name = value;
+            snprintf(symbol, sizeof(symbol), "%u", (unsigned)d->symbol_index);
+            if (d->external) name = symbol_name(document, img, d->symbol_index);
+            else if (d->symbol_index >= 1 && d->symbol_index <= img->section_count) {
+                snprintf(value, sizeof(value), "%.10s,%.10s", img->sections[d->symbol_index - 1].segname, img->sections[d->symbol_index - 1].sectname); name = value;
             }
         }
-        snprintf(number, sizeof(number), "%u", (unsigned)i);
-        snprintf(p, sizeof(p), "%u", (unsigned)pcrel);
-        snprintf(l, sizeof(l), "%u", (unsigned)length);
-        snprintf(e, sizeof(e), "%u", (unsigned)external);
-        snprintf(t, sizeof(t), "%u", (unsigned)type);
-        cells[0] = number;
-        cells[1] = a;
-        cells[2] = sym;
-        cells[3] = p;
-        cells[4] = l;
-        cells[5] = e;
-        cells[6] = t;
-        cells[7] = scattered ? value : "";
-        cells[8] = scattered ? "" : name;
-        if (row(content, cells, img_range(img, rel, 8, XXFV_NO_ADDRESS)) == SIZE_MAX) return XXFV_NO_MEMORY;
+        snprintf(number, sizeof(number), "%u", (unsigned)i); snprintf(pc, sizeof(pc), "%u", (unsigned)d->pcrel);
+        snprintf(length, sizeof(length), "%u", (unsigned)d->length); snprintf(external, sizeof(external), "%u", (unsigned)d->external); snprintf(type, sizeof(type), "%u", (unsigned)d->type);
+        cells[0] = number; cells[1] = address; cells[2] = symbol; cells[3] = pc; cells[4] = length; cells[5] = external; cells[6] = type;
+        cells[7] = d->scattered ? value : ""; cells[8] = d->scattered ? "" : name;
+        if (row(content, cells, img_range(img, (int64_t)d->file_offset, 8, XXFV_NO_ADDRESS)) == SIZE_MAX) { status = XXFV_NO_MEMORY; break; }
+        ++i;
+        if (!xx_macho_record_move_to_next(reader, state, NULL)) break;
     }
     if (count > MACHO_ROW_LIMIT) xxfv_content_set_note(content, "first %u of %u relocations", MACHO_ROW_LIMIT, (unsigned)count);
-    return XXFV_OK;
+    xx_macho_free_records_reading(reader, state);
+    return status;
 }
 
 static xxfv_status fill_toc(xxfv_document *document, mimage *img, const xxfv_node *node, xxfv_content *content)
 {
     static const char *const titles[] = {"#", "symbol_index", "module_index", "Name"};
-    uint32_t count = node->range.offset < 0 ? 0 : (uint32_t)(node->range.size / 8), i;
+    Abstractformat *reader = image_reader(document, img);
+    xx_macho_record_state *state;
+    const xx_macho_record *record;
+    uint32_t i = 0;
+    xxfv_status status = XXFV_OK;
     if (!xxfv_content_columns(content, XXFV_VIEW_TABLE, 4, titles)) return XXFV_NO_MEMORY;
-    for (i = 0; i < count && i < MACHO_ROW_LIMIT; ++i) {
-        uint32_t symbol, module;
-        int64_t rel = node->range.offset - img->base + (int64_t)i * 8;
-        char number[16], s[16], m[16];
+    state = records_at(document, img, node, XX_MACHO_RECORD_DYSYMTAB_TOC);
+    if (!state) return node->range.offset < img->base || node->range.size < 0 ? XXFV_OK : XXFV_NO_MEMORY;
+    while (i < MACHO_ROW_LIMIT && (record = xx_macho_get_current_record(reader, state)) != NULL) {
+        const xx_macho_dysymtab_record *d = &record->dysymtab;
+        char number[16], symbol[16], module[16];
         const char *cells[4];
-        if (!img_u32(document, img, rel, &symbol) || !img_u32(document, img, rel + 4, &module)) break;
-        snprintf(number, sizeof(number), "%u", (unsigned)i);
-        snprintf(s, sizeof(s), "%u", (unsigned)symbol);
-        snprintf(m, sizeof(m), "%u", (unsigned)module);
-        cells[0] = number;
-        cells[1] = s;
-        cells[2] = m;
-        cells[3] = symbol_name(document, img, symbol);
-        if (row(content, cells, img_range(img, rel, 8, XXFV_NO_ADDRESS)) == SIZE_MAX) return XXFV_NO_MEMORY;
+        snprintf(number, sizeof(number), "%u", (unsigned)i); snprintf(symbol, sizeof(symbol), "%u", (unsigned)d->symbol_index); snprintf(module, sizeof(module), "%u", (unsigned)d->module_index);
+        cells[0] = number; cells[1] = symbol; cells[2] = module; cells[3] = symbol_name(document, img, d->symbol_index);
+        if (row(content, cells, img_range(img, (int64_t)d->file_offset, 8, XXFV_NO_ADDRESS)) == SIZE_MAX) { status = XXFV_NO_MEMORY; break; }
+        ++i;
+        if (!xx_macho_record_move_to_next(reader, state, NULL)) break;
     }
-    return XXFV_OK;
+    xx_macho_free_records_reading(reader, state);
+    return status;
 }
 
 static xxfv_status fill_modules(xxfv_document *document, mimage *img, const xxfv_node *node, xxfv_content *content)
 {
     static const char *const titles[] = {"#", "Name", "iextdefsym", "nextdefsym", "irefsym", "nrefsym", "ilocalsym", "nlocalsym", "iextrel/nextrel"};
-    uint32_t entry = img->is64 ? 56u : 52u, count = node->range.offset < 0 ? 0 : (uint32_t)(node->range.size / entry), i, k;
+    Abstractformat *reader = image_reader(document, img);
+    xx_macho_record_state *state;
+    const xx_macho_record *record;
+    uint32_t i = 0, k;
+    xxfv_status status = XXFV_OK;
     if (!xxfv_content_columns(content, XXFV_VIEW_TABLE, 9, titles)) return XXFV_NO_MEMORY;
-    for (i = 0; i < count && i < MACHO_ROW_LIMIT; ++i) {
-        uint8_t b[40];
-        uint32_t v[10];
-        int64_t rel = node->range.offset - img->base + (int64_t)i * entry;
+    state = records_at(document, img, node, XX_MACHO_RECORD_DYSYMTAB_MODULE);
+    if (!state) return node->range.offset < img->base || node->range.size < 0 ? XXFV_OK : XXFV_NO_MEMORY;
+    while (i < MACHO_ROW_LIMIT && (record = xx_macho_get_current_record(reader, state)) != NULL) {
+        const xx_macho_dysymtab_record *d = &record->dysymtab;
+        uint32_t v[6] = {d->iextdefsym, d->nextdefsym, d->irefsym, d->nrefsym, d->ilocalsym, d->nlocalsym};
         char cell[8][24];
         const char *cells[9];
-        if (!img_read(document, img, rel, b, 40)) break;
-        for (k = 0; k < 10; ++k) v[k] = get32(b + k * 4, img->big);
         snprintf(cell[0], sizeof(cell[0]), "%u", (unsigned)i);
-        for (k = 1; k < 7; ++k) snprintf(cell[k], sizeof(cell[k]), "%u", (unsigned)v[k]);
-        snprintf(cell[7], sizeof(cell[7]), "%u/%u", (unsigned)v[7], (unsigned)v[8]);
-        cells[0] = cell[0];
-        cells[1] = string_at(document, img, v[0]);
+        for (k = 0; k < 6; ++k) snprintf(cell[k + 1], sizeof(cell[k + 1]), "%u", (unsigned)v[k]);
+        snprintf(cell[7], sizeof(cell[7]), "%u/%u", (unsigned)d->iextrel, (unsigned)d->nextrel);
+        cells[0] = cell[0]; cells[1] = string_at(document, img, d->module_name);
         for (k = 1; k < 7; ++k) cells[k + 1] = cell[k];
         cells[8] = cell[7];
-        if (row(content, cells, img_range(img, rel, entry, XXFV_NO_ADDRESS)) == SIZE_MAX) return XXFV_NO_MEMORY;
+        if (row(content, cells, img_range(img, (int64_t)d->file_offset, d->encoded_size, XXFV_NO_ADDRESS)) == SIZE_MAX) { status = XXFV_NO_MEMORY; break; }
+        ++i;
+        if (!xx_macho_record_move_to_next(reader, state, NULL)) break;
     }
-    return XXFV_OK;
+    xx_macho_free_records_reading(reader, state);
+    return status;
 }
 
 static xxfv_status fill_functions(xxfv_document *document, mimage *img, const xxfv_node *node, xxfv_content *content)
 {
     static const char *const titles[] = {"#", "Offset", "Address", "Name", "Demangled"};
-    size_t size = 0, position = 0;
-    int cut = 0, damaged = 0;
+    Abstractformat *reader = image_reader(document, img);
+    xx_macho_record_state *state;
+    const xx_macho_record *record;
     uint32_t rows = 0;
-    uint64_t address = img_text_base(img);
-    uint8_t *data;
+    xxfv_status status = XXFV_OK;
     if (!xxfv_content_columns(content, XXFV_VIEW_TABLE, 5, titles)) return XXFV_NO_MEMORY;
-    if (node->range.offset < 0) return XXFV_OK;
-    data = img_payload(document, img, node->range.offset - img->base, (uint64_t)node->range.size, &size, &cut);
-    if (!data) return XXFV_OK;
-    while (position < size && rows < MACHO_ROW_LIMIT) {
-        uint64_t delta;
-        int64_t rel;
+    state = records_at(document, img, node, XX_MACHO_RECORD_FUNCTION_START);
+    if (!state) return node->range.offset < img->base || node->range.size < 0 ? XXFV_OK : XXFV_NO_MEMORY;
+    while (rows < MACHO_ROW_LIMIT && (record = xx_macho_get_current_record(reader, state)) != NULL) {
+        uint64_t address = record->function_start.address;
+        int64_t rel = img_offset(img, address);
         char number[16], offset[24] = "", va[24];
-        const char *name, *cells[5];
-        char *demangled;
-        size_t r;
-        if (!data[position]) break; /* the zero padding at the end */
-        if (!read_uleb(data, size, &position, &delta)) {
-            damaged = 1;
-            break;
-        }
-        address += delta;
-        rel = img_offset(img, address);
+        const char *name = symbol_at_address(document, img, address), *cells[5];
+        char *demangled = xxfv_demangle(name);
+        size_t result;
         snprintf(number, sizeof(number), "%u", (unsigned)rows);
         if (rel >= 0) snprintf(offset, sizeof(offset), "0x%llX", (unsigned long long)(img->base + rel));
         snprintf(va, sizeof(va), "0x%llX", (unsigned long long)address);
-        name = symbol_at_address(document, img, address);
-        demangled = xxfv_demangle(name);
-        cells[0] = number;
-        cells[1] = offset;
-        cells[2] = va;
-        cells[3] = name;
-        cells[4] = demangled ? demangled : "";
-        r = row(content, cells, rel >= 0 ? img_range(img, rel, 1, address) : xxfv_range_make(XXFV_NO_OFFSET, 0, address));
+        cells[0] = number; cells[1] = offset; cells[2] = va; cells[3] = name; cells[4] = demangled ? demangled : "";
+        result = row(content, cells, rel >= 0 ? img_range(img, rel, 1, address) : xxfv_range_make(XXFV_NO_OFFSET, 0, address));
         free(demangled);
-        if (r == SIZE_MAX) {
-            free(data);
-            return XXFV_NO_MEMORY;
-        }
+        if (result == SIZE_MAX) { status = XXFV_NO_MEMORY; break; }
         ++rows;
+        if (!xx_macho_record_move_to_next(reader, state, NULL)) break;
     }
     if (rows >= MACHO_ROW_LIMIT) xxfv_content_set_note(content, "first %u functions", MACHO_ROW_LIMIT);
-    else if (damaged) xxfv_content_set_note(content, "the function starts are damaged after %u entries", (unsigned)rows);
-    free(data);
-    return XXFV_OK;
+    else if (state->malformed) xxfv_content_set_note(content, "the function starts are damaged after %u entries", (unsigned)rows);
+    xx_macho_free_records_reading(reader, state);
+    return status;
 }
 
 static xxfv_status fill_data_in_code(xxfv_document *document, mimage *img, const xxfv_node *node, xxfv_content *content)
 {
     static const char *const titles[] = {"#", "Offset", "Length", "Kind", "Address"};
-    uint32_t count = node->range.offset < 0 ? 0 : (uint32_t)(node->range.size / 8), i;
+    Abstractformat *reader = image_reader(document, img);
+    xx_macho_record_state *state;
+    const xx_macho_record *record;
+    uint32_t i = 0;
+    xxfv_status status = XXFV_OK;
     if (!xxfv_content_columns(content, XXFV_VIEW_TABLE, 5, titles)) return XXFV_NO_MEMORY;
-    for (i = 0; i < count && i < MACHO_ROW_LIMIT; ++i) {
-        uint8_t b[8];
-        uint32_t offset;
-        uint16_t length, kind;
-        int64_t rel = node->range.offset - img->base + (int64_t)i * 8;
-        uint64_t address;
-        char number[16], o[16], l[16], k[40], a[24] = "";
+    state = records_at(document, img, node, XX_MACHO_RECORD_DATA_IN_CODE);
+    if (!state) return node->range.offset < img->base || node->range.size < 0 ? XXFV_OK : XXFV_NO_MEMORY;
+    while (i < MACHO_ROW_LIMIT && (record = xx_macho_get_current_record(reader, state)) != NULL) {
+        const xx_macho_data_in_code_record *d = &record->data_in_code;
+        uint64_t address = d->address;
+        char number[16], offset[16], length[16], kind[40], va[24] = "";
         const char *cells[5];
-        if (!img_read(document, img, rel, b, 8)) break;
-        offset = get32(b, img->big);
-        length = get16(b + 4, img->big);
-        kind = get16(b + 6, img->big);
-        address = img_address(img, offset);
-        snprintf(number, sizeof(number), "%u", (unsigned)i);
-        snprintf(o, sizeof(o), "0x%X", (unsigned)offset);
-        snprintf(l, sizeof(l), "%u", (unsigned)length);
-        snprintf(k, sizeof(k), "%u %s", (unsigned)kind,
-                 kind == 1   ? "DATA"
-                 : kind == 2 ? "JUMP_TABLE8"
-                 : kind == 3 ? "JUMP_TABLE16"
-                 : kind == 4 ? "JUMP_TABLE32"
-                 : kind == 5 ? "ABS_JUMP_TABLE32"
-                             : "");
-        if (address != XXFV_NO_ADDRESS) snprintf(a, sizeof(a), "0x%llX", (unsigned long long)address);
-        cells[0] = number;
-        cells[1] = o;
-        cells[2] = l;
-        cells[3] = k;
-        cells[4] = a;
-        if (row(content, cells, img_range(img, offset, length, address)) == SIZE_MAX) return XXFV_NO_MEMORY;
+        snprintf(number, sizeof(number), "%u", (unsigned)i); snprintf(offset, sizeof(offset), "0x%X", (unsigned)d->offset); snprintf(length, sizeof(length), "%u", (unsigned)d->length);
+        snprintf(kind, sizeof(kind), "%u %s", (unsigned)d->kind, d->kind == 1 ? "DATA" : d->kind == 2 ? "JUMP_TABLE8" : d->kind == 3 ? "JUMP_TABLE16" : d->kind == 4 ? "JUMP_TABLE32" : d->kind == 5 ? "ABS_JUMP_TABLE32" : "");
+        if (address != XXFV_NO_ADDRESS) snprintf(va, sizeof(va), "0x%llX", (unsigned long long)address);
+        cells[0] = number; cells[1] = offset; cells[2] = length; cells[3] = kind; cells[4] = va;
+        if (row(content, cells, img_range(img, d->offset, d->length, address)) == SIZE_MAX) { status = XXFV_NO_MEMORY; break; }
+        ++i;
+        if (!xx_macho_record_move_to_next(reader, state, NULL)) break;
     }
-    return XXFV_OK;
+    xx_macho_free_records_reading(reader, state);
+    return status;
 }
 
 static xxfv_status fill_code_signature(xxfv_document *document, mimage *img, const xxfv_node *node, xxfv_content *content)
@@ -2619,71 +2273,98 @@ static xxfv_status fill_blob_text(xxfv_document *document, mimage *img, const xx
 static xxfv_status fill_chained_imports(xxfv_document *document, mimage *img, const xxfv_node *node, xxfv_content *content)
 {
     static const char *const titles[] = {"#", "Offset", "Raw", "Library ordinal", "Weak", "Name offset", "Addend", "Name"};
-    uint8_t h[28];
-    int64_t base = node->range.offset - img->base;
-    uint32_t imports_offset, count, format, symbols_offset, symbols_format, entry, i;
+    Abstractformat *reader = image_reader(document, img);
+    xx_macho_chained_fixups_header header;
+    xx_macho_record_state *state;
+    const xx_macho_record *record;
+    uint32_t i = 0;
+    xxfv_status status = XXFV_OK;
     if (!xxfv_content_columns(content, XXFV_VIEW_TABLE, 8, titles)) return XXFV_NO_MEMORY;
-    if (node->range.offset < 0 || !img_read(document, img, base, h, 28)) return XXFV_OK;
-    imports_offset = get32(h + 8, img->big);
-    symbols_offset = get32(h + 12, img->big);
-    count = get32(h + 16, img->big);
-    format = get32(h + 20, img->big);
-    symbols_format = get32(h + 24, img->big);
-    entry = format == 1 ? 4u : format == 2 ? 8u : format == 3 ? 16u : 0u;
-    if (!entry) {
-        xxfv_content_set_note(content, "unknown imports format %u", (unsigned)format);
-        return XXFV_OK;
-    }
-    for (i = 0; i < count && i < MACHO_ROW_LIMIT; ++i) {
-        uint8_t b[16];
-        int64_t rel = base + imports_offset + (int64_t)i * entry;
-        uint64_t raw;
-        uint32_t ordinal, weak, name_offset;
-        int64_t addend = 0;
-        char number[16], off[24], r[24], o[16], w[4], n[16], a[24] = "", name[256] = "";
+    if (!xx_macho_read_chained_fixups_header(reader, &header, NULL)) return XXFV_OK;
+    if (header.imports_format < 1 || header.imports_format > 3) { xxfv_content_set_note(content, "unknown imports format %u", (unsigned)header.imports_format); return XXFV_OK; }
+    state = records_at(document, img, node, XX_MACHO_RECORD_CHAINED_IMPORT);
+    if (!state) return node->range.offset < img->base || node->range.size < 0 ? XXFV_OK : XXFV_NO_MEMORY;
+    while (i < MACHO_ROW_LIMIT && (record = xx_macho_get_current_record(reader, state)) != NULL) {
+        const xx_macho_chained_import_record *d = &record->chained_import;
+        char number[16], offset[24], raw[24], ordinal[16], weak[4], name_offset[16], addend[24] = "", name[256];
         const char *cells[8];
-        if ((uint64_t)imports_offset + (uint64_t)(i + 1) * entry > (uint64_t)node->range.size || !img_read(document, img, rel, b, entry)) break;
-        if (format == 3) {
-            raw = get64(b, img->big);
-            ordinal = (uint32_t)(raw & 0xFFFF);
-            weak = (uint32_t)((raw >> 16) & 1);
-            name_offset = (uint32_t)(raw >> 32);
-            addend = (int64_t)get64(b + 8, img->big);
-        } else {
-            raw = get32(b, img->big);
-            ordinal = (uint32_t)(raw & 0xFF);
-            weak = (uint32_t)((raw >> 8) & 1);
-            name_offset = (uint32_t)(raw >> 9);
-            if (format == 2) addend = (int32_t)get32(b + 4, img->big);
-        }
-        if (!symbols_format && (uint64_t)symbols_offset + name_offset < (uint64_t)node->range.size) {
-            uint8_t text[256];
-            size_t length = (size_t)((uint64_t)node->range.size - symbols_offset - name_offset);
-            if (length > sizeof(text) - 1) length = sizeof(text) - 1;
-            if (img_read(document, img, base + symbols_offset + name_offset, text, length)) {
-                text[length] = 0;
-                copy_name(name, text, strlen((const char *)text));
-            }
-        }
-        snprintf(number, sizeof(number), "%u", (unsigned)i);
-        snprintf(off, sizeof(off), "0x%llX", (unsigned long long)(img->base + rel));
-        snprintf(r, sizeof(r), "0x%llX", (unsigned long long)raw);
-        snprintf(o, sizeof(o), "%d", format == 3 ? (int)(int16_t)ordinal : (int)(int8_t)ordinal);
-        snprintf(w, sizeof(w), "%u", (unsigned)weak);
-        snprintf(n, sizeof(n), "0x%X", (unsigned)name_offset);
-        if (format != 1) snprintf(a, sizeof(a), "%lld", (long long)addend);
-        cells[0] = number;
-        cells[1] = off;
-        cells[2] = r;
-        cells[3] = o;
-        cells[4] = w;
-        cells[5] = n;
-        cells[6] = a;
-        cells[7] = name;
-        if (row(content, cells, img_range(img, rel, entry, XXFV_NO_ADDRESS)) == SIZE_MAX) return XXFV_NO_MEMORY;
+        snprintf(number, sizeof(number), "%u", (unsigned)i); snprintf(offset, sizeof(offset), "0x%llX", (unsigned long long)(img->base + (int64_t)d->file_offset));
+        snprintf(raw, sizeof(raw), "0x%llX", (unsigned long long)d->raw); snprintf(ordinal, sizeof(ordinal), "%d", (int)d->library_ordinal);
+        snprintf(weak, sizeof(weak), "%u", (unsigned)d->weak); snprintf(name_offset, sizeof(name_offset), "0x%X", (unsigned)d->name_offset);
+        if (d->format != 1) snprintf(addend, sizeof(addend), "%lld", (long long)d->addend);
+        copy_name(name, (const uint8_t *)(d->name ? d->name : ""), d->name && strlen(d->name) < sizeof(name) - 1 ? strlen(d->name) : sizeof(name) - 1);
+        cells[0] = number; cells[1] = offset; cells[2] = raw; cells[3] = ordinal; cells[4] = weak; cells[5] = name_offset; cells[6] = addend; cells[7] = name;
+        if (row(content, cells, img_range(img, (int64_t)d->file_offset, d->encoded_size, XXFV_NO_ADDRESS)) == SIZE_MAX) { status = XXFV_NO_MEMORY; break; }
+        ++i;
+        if (!xx_macho_record_move_to_next(reader, state, NULL)) break;
     }
-    if (symbols_format) xxfv_content_set_note(content, "the symbol pool is compressed (format %u); names not shown", (unsigned)symbols_format);
-    return XXFV_OK;
+    if (header.symbols_format) xxfv_content_set_note(content, "the symbol pool is compressed (format %u); names not shown", (unsigned)header.symbols_format);
+    xx_macho_free_records_reading(reader, state);
+    return status;
+}
+
+static xxfv_status fill_chained_records(xxfv_document *document, mimage *img, const xxfv_node *node, xxfv_content *content)
+{
+    static const char *const start_titles[] = {"Segment", "Info offset", "Page", "Page size", "Pointer format", "Segment offset", "Page start", "Max pointer"};
+    static const char *const fixup_titles[] = {"#", "Offset", "Address", "Kind", "Target/Import", "Symbol", "Library ordinal", "Addend", "Authentication"};
+    Abstractformat *reader = image_reader(document, img);
+    int starts = node->tag == P_CHAINED_STARTS;
+    xx_macho_record_state *state;
+    const xx_macho_record *record;
+    uint32_t rows = 0;
+    xxfv_status status = XXFV_OK;
+    if (!xxfv_content_columns(content, XXFV_VIEW_TABLE, starts ? 8 : 9, starts ? start_titles : fixup_titles)) return XXFV_NO_MEMORY;
+    state = records_at(document, img, node, starts ? XX_MACHO_RECORD_CHAINED_START : XX_MACHO_RECORD_CHAINED_FIXUP);
+    if (!state) return XXFV_NO_MEMORY;
+    while (rows < MACHO_ROW_LIMIT && (record = xx_macho_get_current_record(reader, state)) != NULL) {
+        char values[9][80];
+        const char *cells[9];
+        xxfv_range range;
+        size_t k;
+        memset(values, 0, sizeof(values));
+        for (k = 0; k < 9; ++k) cells[k] = values[k];
+        if (starts) {
+            const xx_macho_chained_start_record *d = &record->chained_start;
+            snprintf(values[0], sizeof(values[0]), "%u", (unsigned)d->segment_index);
+            cells[1] = cells[2] = cells[3] = cells[4] = cells[5] = cells[7] = "-";
+            if (d->present) {
+                snprintf(values[1], sizeof(values[1]), "0x%X", (unsigned)d->segment_info_offset);
+                snprintf(values[3], sizeof(values[3]), "0x%X", (unsigned)d->page_size);
+                snprintf(values[4], sizeof(values[4]), "%u", (unsigned)d->pointer_format);
+                snprintf(values[5], sizeof(values[5]), "0x%llX", (unsigned long long)d->segment_offset);
+                snprintf(values[7], sizeof(values[7]), "0x%X", (unsigned)d->max_valid_pointer);
+                cells[1] = values[1]; cells[3] = values[3]; cells[4] = values[4]; cells[5] = values[5]; cells[7] = values[7];
+            }
+            if (d->has_page) {
+                snprintf(values[2], sizeof(values[2]), "%u/%u", (unsigned)d->page_index, (unsigned)d->page_count);
+                snprintf(values[6], sizeof(values[6]), "0x%X%s", (unsigned)d->page_start, d->page_start == 0xFFFF ? " NONE" : (d->page_start & 0x8000) ? " MULTI" : "");
+                cells[2] = values[2];
+            } else cells[6] = d->present ? "no pages" : "absent";
+            range = img_range(img, (int64_t)d->file_offset, d->has_page ? 2 : d->present ? d->size : 4, XXFV_NO_ADDRESS);
+        } else {
+            const xx_macho_chained_fixup_record *d = &record->chained_fixup;
+            snprintf(values[0], sizeof(values[0]), "%u", (unsigned)rows);
+            snprintf(values[1], sizeof(values[1]), "0x%llX", (unsigned long long)(img->base + (int64_t)d->file_offset));
+            snprintf(values[2], sizeof(values[2]), "0x%llX", (unsigned long long)d->address);
+            cells[3] = d->bind ? "bind" : "rebase";
+            if (d->bind) {
+                snprintf(values[4], sizeof(values[4]), "import %u", (unsigned)d->import_index);
+                cells[5] = d->name ? d->name : "";
+                snprintf(values[6], sizeof(values[6]), "%lld", (long long)d->library_ordinal);
+                snprintf(values[7], sizeof(values[7]), "%lld", (long long)d->addend);
+            } else snprintf(values[4], sizeof(values[4]), "0x%llX", (unsigned long long)d->target);
+            if (d->authenticated) snprintf(values[8], sizeof(values[8]), "key %u, diversity 0x%X%s", (unsigned)d->key, (unsigned)d->diversity, d->address_diversity ? ", address" : "");
+            range = img_range(img, (int64_t)d->file_offset, 8, d->address);
+        }
+        if (row(content, cells, range) == SIZE_MAX) { status = XXFV_NO_MEMORY; break; }
+        ++rows;
+        if (!xx_macho_record_move_to_next(reader, state, NULL)) break;
+    }
+    if (rows >= MACHO_ROW_LIMIT || state->capped) xxfv_content_set_note(content, "first %u chained records", (unsigned)rows);
+    else if (state->unsupported) xxfv_content_set_note(content, "the chained data contains an unsupported format");
+    else if (state->malformed || state->truncated) xxfv_content_set_note(content, "the chained data is damaged; %u records read", (unsigned)rows);
+    xx_macho_free_records_reading(reader, state);
+    return status;
 }
 
 static xxfv_status fill_exceptions(xxfv_document *document, macho_state *state, mimage *img, xxfv_content *content)
@@ -2896,6 +2577,8 @@ static xxfv_status macho_fill(xxfv_document *document, void *opaque, size_t id, 
         case P_CODE_SIGNATURE: return fill_code_signature(document, img, node, content);
         case P_BLOB_TEXT: return fill_blob_text(document, img, node, content);
         case P_CHAINED_IMPORTS: return fill_chained_imports(document, img, node, content);
+        case P_CHAINED_STARTS:
+        case P_CHAINED_FIXUPS: return fill_chained_records(document, img, node, content);
         case P_EXCEPTIONS: return fill_exceptions(document, state, img, content);
         case P_OVERLAY:
             xxfv_content_field(content, "Offset", NULL, node->range, "0x%llX", (unsigned long long)node->range.offset);

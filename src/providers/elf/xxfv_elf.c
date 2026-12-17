@@ -1,6 +1,7 @@
 /* Copyright (c) 2026 hors<horsicq@gmail.com>. SPDX-License-Identifier: MIT */
 /* ELF pages. The reader owns normalized headers and streams; DataStructs owns
- * structure definitions. Local decoding is limited to bounded table views. */
+ * structure definitions. Native notes, relocations, symbols and dynamic
+ * entries are decoded by the ELF reader. */
 #include "xxformatviewer/xxformatviewer.h"
 #include <xxfclib/formats/executable/elf/xx_elf.h>
 #include <xxfclib/formats/executable/elf/xx_elf_dwarf_analysis.h>
@@ -18,14 +19,12 @@ enum {
     E_RUNPATH, E_RPATH, E_INTERP, E_NOTES, E_WORDS, E_STRUCTS, E_CORE,
     E_DWARF, E_UNITS, E_DIES, E_DIE, E_ABBREVS, E_ABBREV, E_LINES,
     E_FILES, E_ANALYSIS, E_TYPES, E_FUNCTIONS, E_PARAMETERS, E_VARIABLES,
-    E_ACCESSES, E_CAPABILITIES, E_NOTE
+    E_ACCESSES, E_CAPABILITIES, E_NOTE, E_DYNAMIC_RELOC
 };
 typedef struct elf_state {
     xx_elf *elf; /* borrowed from document */
     xx_elf_inspection inspect;
     int valid, has_debug, dwarf_loaded, analysis_loaded;
-    uint64_t *extended_indices; /* companion header index for displayed symtabs */
-    size_t displayed_sections;
     xx_elf_dwarf *dwarf;
     xx_elf_dwarf_analysis *analysis;
 } elf_state;
@@ -91,22 +90,13 @@ static xxfv_status open_elf(xxfv_document *d, void **out)
     s->elf = (xx_elf *)xxfv_document_reader(d);
     s->valid = s->elf && s->elf->header_size >= (s->elf->elf_class == 2 ? 64 : 52);
     if (s->valid) {
-        s->displayed_sections = (size_t)(s->elf->section_header_count > ELF_LIMIT ? ELF_LIMIT : s->elf->section_header_count);
-        if (s->displayed_sections) {
-            s->extended_indices = (uint64_t *)malloc(s->displayed_sections*sizeof(*s->extended_indices));
-            if (!s->extended_indices) { free(s); return XXFV_NO_MEMORY; }
-            for (i = 0; i < s->displayed_sections; ++i) s->extended_indices[i] = UINT64_MAX;
-        }
         xx_elf_inspect_parse(s->elf, &s->inspect, NULL);
         xxfv_document_set_entry(d, s->elf->type == XX_ELF_TYPE_REL || !s->elf->entry_point ? XXFV_NO_ADDRESS : s->elf->entry_point);
-        /* Metadata association scans the reader's already validated array,
-         * independently of the visible row cap (XINDEX companions are often
-         * beyond section 65535). No file-sized allocations are made here. */
+        /* Debug-section discovery scans the validated array independently
+         * of the visible row cap. */
         for (i = 0; i < s->elf->section_header_count; ++i) {
             const xx_elf_section_header *h = xx_elf_get_section_header(s->elf,i);
             char name[256];
-            if (h->type == XX_ELF_SECTION_SYMTAB_SHNDX && h->link < s->displayed_sections)
-                s->extended_indices[h->link] = i;
             if (!s->has_debug && h->type == XX_ELF_SECTION_PROGBITS) {
                 section_name(d, s, i, name, sizeof(name));
                 if (!strncmp(name, ".debug_", 7) || !strncmp(name, ".zdebug_", 8)) s->has_debug = 1;
@@ -123,7 +113,6 @@ static void close_elf(void *opaque)
     xx_elf_dwarf_analysis_free(s->analysis);
     xx_elf_dwarf_free(s->dwarf);
     xx_elf_inspect_free(&s->inspect);
-    free(s->extended_indices);
     free(s);
 }
 /* A bounded, printable preview. Never scan to an untrusted NUL beyond a range. */
@@ -220,32 +209,27 @@ static int inside(const xxfv_range *r, const xxfv_struct *st)
     return r->offset >= 0 && r->size >= 0 && st->data.offset >= r->offset && st->data.total_size >= 0 &&
         st->data.offset - r->offset <= r->size && st->data.total_size <= r->size - (st->data.offset - r->offset);
 }
-static xxfv_range linked_strings(xxfv_document *d, elf_state *s, const xxfv_node *n);
+static xxfv_range linked_strings(xxfv_document *d, elf_state *s, const xxfv_node *n, xxfv_status *status);
 typedef struct elf_note {
     uint64_t size, name_size, descriptor, descriptor_size, type;
 } elf_note;
+/** Select the note table owned by a program/section page. */
+static xx_elf_note_options note_options(const xxfv_node *n)
+{
+    xx_elf_note_options o = xx_elf_note_options_default();
+    o.source = n->index & ELF_PROGRAM ? XX_ELF_NOTE_SOURCE_PROGRAM : XX_ELF_NOTE_SOURCE_SECTION;
+    o.table_index = n->index & ~ELF_PROGRAM;
+    return o;
+}
 static int read_note(xxfv_document *d, elf_state *s, const xxfv_node *n, uint64_t pos, elf_note *note)
 {
-    unsigned char b[12]; uint64_t alignment = 4, total, end;
-    if (n->range.offset < 0 || n->range.size < 0) return 0;
-    total = (uint64_t)n->range.size;
-    if (pos > total || total-pos < 12 || !xxfv_read(d,n->range.offset+(int64_t)pos,b,12)) return 0;
-    if (n->index & ELF_PROGRAM) {
-        const xx_elf_program_header *h = xx_elf_get_program_header(s->elf,n->index & ~ELF_PROGRAM);
-        if (h && h->alignment == 8) alignment = 8;
-    } else {
-        const xx_elf_section_header *h = xx_elf_get_section_header(s->elf,n->index);
-        if (h && h->address_alignment == 8) alignment = 8;
-    }
-    note->name_size = number(b,4,s->elf->data_encoding == 2);
-    note->descriptor_size = number(b+4,4,s->elf->data_encoding == 2);
-    note->type = number(b+8,4,s->elf->data_encoding == 2);
-    if (note->name_size > total-pos-12) return 0;
-    note->descriptor = (pos+12+note->name_size+alignment-1)&~(alignment-1);
-    if (note->descriptor > total || note->descriptor_size > total-note->descriptor) return 0;
-    end = (note->descriptor+note->descriptor_size+alignment-1)&~(alignment-1);
-    if (end > total) return 0;
-    note->size = end-pos;
+    xx_elf_note raw;
+    xx_elf_note_options o = note_options(n);
+    (void)d;
+    if (n->range.offset < 0 || pos > UINT64_MAX-(uint64_t)n->range.offset || !xx_elf_note_from_offset(s->elf,o.source,o.table_index,(uint64_t)n->range.offset+pos,&raw,NULL)) return 0;
+    note->size = raw.size; note->name_size = raw.name_size;
+    note->descriptor = raw.descriptor_offset-(uint64_t)n->range.offset;
+    note->descriptor_size = raw.descriptor_size; note->type = raw.type;
     return 1;
 }
 static xxfv_status expand_structs(xxfv_document *d, size_t parent, xxfv_range range)
@@ -317,22 +301,32 @@ static xxfv_status expand(xxfv_document *d, void *opaque, size_t id)
                 ADD(d,id,name,kind == E_INTERP ? XXFV_VIEW_TEXT : XXFV_VIEW_TABLE,kind,owner,n.range,kind != E_INTERP);
         }
     } else if (n.tag == E_DYNAMIC) {
-        xxfv_range strings = linked_strings(d,s,&n);
+        xxfv_status string_status = XXFV_OK;
+        xxfv_range strings = linked_strings(d,s,&n,&string_status);
+        if (string_status != XXFV_OK) return string_status;
+        if ((n.index & ELF_PROGRAM) && !e->section_header_count)
+            ADD(d,id,"Relocations",XXFV_VIEW_TABLE,E_DYNAMIC_RELOC,n.index,none,0);
         ADD(d,id,"Libraries",XXFV_VIEW_TABLE,E_LIBRARIES,n.index,n.range,0);
         ADD(d,id,"RunPath",XXFV_VIEW_TABLE,E_RUNPATH,n.index,n.range,0);
         ADD(d,id,"RPath",XXFV_VIEW_TABLE,E_RPATH,n.index,n.range,0);
         if (xxfv_range_has_bytes(&strings)) ADD(d,id,"String table",XXFV_VIEW_TABLE,E_STRINGS,n.index,strings,0);
         return expand_structs(d,id,n.range);
     } else if (n.tag == E_NOTES) {
-        uint64_t pos = 0;
-        for (i = 0; i < ELF_LIMIT; ++i) {
-            elf_note note; char name[256], title[320];
-            if (!read_note(d,s,&n,pos,&note)) break;
-            string_at(d,(uint64_t)n.range.offset+pos+12,note.name_size,name,sizeof(name));
+        xx_elf_note_options o = note_options(&n);
+        xx_pd_struct pd = xx_pd_init();
+        xx_elf_note_cursor *cursor = xx_elf_note_cursor_create(e,&o,&pd);
+        const xx_elf_note *note;
+        for (i = 0; i < ELF_LIMIT && (note = xx_elf_note_cursor_current(cursor)) != NULL; ++i) {
+            char name[256], title[320];
+            string_at(d,note->name_offset,note->name_size,name,sizeof(name));
             snprintf(title,sizeof(title),"[%llu] %s",(unsigned long long)i,*name ? name : "(no name)");
-            ADD(d,id,title,XXFV_VIEW_GROUP,E_NOTE,n.index,bytes_range(d,(uint64_t)n.range.offset+pos,note.size,XXFV_NO_ADDRESS),1);
-            pos += note.size;
+            if (add(d,id,title,XXFV_VIEW_GROUP,E_NOTE,n.index,bytes_range(d,note->offset,note->size,XXFV_NO_ADDRESS),1) == XXFV_NO_NODE) {
+                xx_elf_note_cursor_free(cursor); return XXFV_NO_MEMORY;
+            }
+            if (!xx_elf_note_cursor_move_next(cursor,&pd)) break;
         }
+        xx_elf_note_cursor_free(cursor);
+        if (pd.last_error == XXFC_ERR_OUT_OF_MEMORY) return XXFV_NO_MEMORY;
     } else if (n.tag == E_NOTE) {
         elf_note note; uint64_t header_index = ((uint64_t)XX_ELF_DATA_STRUCT_NOTE_HEADER << 32) | UINT32_MAX;
         size_t at, total = xxfv_struct_count(d);
@@ -467,27 +461,26 @@ static xxfv_status fill_fields(xxfv_document *d, elf_state *s, const xxfv_node *
     return c->failed ? XXFV_NO_MEMORY : XXFV_OK;
 }
 /* Locate the string table associated with a symbol or dynamic dataset. */
-static xxfv_range linked_strings(xxfv_document *d, elf_state *s, const xxfv_node *n)
+static xxfv_range linked_strings(xxfv_document *d, elf_state *s, const xxfv_node *n, xxfv_status *status)
 {
     if (!(n->index & ELF_PROGRAM)) {
         const xx_elf_section_header *h = xx_elf_get_section_header(s->elf,n->index);
         const xx_elf_section_header *str = h ? xx_elf_get_section_header(s->elf,h->link) : NULL;
         if (str && str->type == XX_ELF_SECTION_STRTAB) return section_range(d,str);
     } else {
-        uint64_t at, addr = 0, size = 0, stride = s->elf->elf_class == 2 ? 16 : 8, count;
-        unsigned width = s->elf->elf_class == 2 ? 8 : 4;
-        unsigned char b[16]; int be = s->elf->data_encoding == 2;
-        if (n->range.offset < 0 || n->range.size < 0) return xxfv_range_none();
-        count = (uint64_t)n->range.size/stride;
-        for (at = 0; at < count && at < ELF_LIMIT; ++at) {
-            uint64_t tag, val;
-            if (!xxfv_read(d,n->range.offset+(int64_t)(at*stride),b,(size_t)stride)) break;
-            tag = number(b,width,be); val = number(b+width,width,be);
-            if (!tag) break;
-            if (tag == 5) addr = val;
-            if (tag == 10) size = val;
+        uint64_t addr = 0, size = 0;
+        int have_addr = 0;
+        xx_pd_struct pd = xx_pd_init();
+        xx_elf_dynamic_state *cursor = xx_elf_create_dynamic_reading(s->elf,n->index,&pd);
+        const xx_elf_dynamic_record *r;
+        while ((r = xx_elf_get_current_dynamic(s->elf,cursor)) != NULL) {
+            if (r->tag == 5) { addr = r->value; have_addr = 1; }
+            if (r->tag == 10) size = r->value;
+            if (!xx_elf_dynamic_move_to_next(s->elf,cursor,&pd)) break;
         }
-        if (addr && size) {
+        if (status && pd.last_error == XXFC_ERR_OUT_OF_MEMORY) *status = XXFV_NO_MEMORY;
+        xx_elf_free_dynamic_reading(s->elf,cursor);
+        if (have_addr && size) {
             int64_t off = xxfv_document_address_to_offset(d,addr);
             int64_t last = size-1 <= UINT64_MAX-addr ? xxfv_document_address_to_offset(d,addr+size-1) : -1;
             if (off >= 0 && last >= off && (uint64_t)(last-off) == size-1) return bytes_range(d,(uint64_t)off,size,addr);
@@ -495,59 +488,49 @@ static xxfv_range linked_strings(xxfv_document *d, elf_state *s, const xxfv_node
     }
     return xxfv_range_none();
 }
-static void table_string(xxfv_document *d, xxfv_range r, uint64_t index, char *out, size_t size)
+/** Preserve the existing printable, bounded cell previews. */
+static void printable_preview(const char *text, char *out, size_t size)
 {
-    if (r.offset >= 0 && r.size >= 0 && index < (uint64_t)r.size) string_at(d,(uint64_t)r.offset+index,(uint64_t)r.size-index,out,size);
-    else snprintf(out,size,"<invalid string 0x%llX>",(unsigned long long)index);
-}
-static const char *dynamic_name(uint64_t tag)
-{
-    switch (tag) {
-        case 0: return "NULL"; case 1: return "NEEDED"; case 2: return "PLTRELSZ";
-        case 3: return "PLTGOT"; case 4: return "HASH"; case 5: return "STRTAB";
-        case 6: return "SYMTAB"; case 7: return "RELA"; case 8: return "RELASZ";
-        case 9: return "RELAENT"; case 10: return "STRSZ"; case 11: return "SYMENT";
-        case 12: return "INIT"; case 13: return "FINI"; case 14: return "SONAME";
-        case 15: return "RPATH"; case 16: return "SYMBOLIC"; case 17: return "REL";
-        case 18: return "RELSZ"; case 19: return "RELENT"; case 20: return "PLTREL";
-        case 21: return "DEBUG"; case 22: return "TEXTREL"; case 23: return "JMPREL";
-        case 25: return "INIT_ARRAY"; case 26: return "FINI_ARRAY"; case 27: return "INIT_ARRAYSZ";
-        case 28: return "FINI_ARRAYSZ"; case 29: return "RUNPATH"; case 30: return "FLAGS";
-        case 35: return "RELRSZ"; case 36: return "RELR"; case 37: return "RELRENT";
-        case 0x6ffffef5: return "GNU_HASH"; case 0x6ffffff0: return "VERSYM";
-        case 0x6ffffffb: return "FLAGS_1"; case 0x6ffffffe: return "VERNEED";
-        case 0x6fffffff: return "VERNEEDNUM"; default: return "Unknown";
+    size_t i;
+    if (!size) return;
+    for (i = 0; text && text[i] && i + 1 < size; ++i) {
+        unsigned char ch = (unsigned char)text[i];
+        out[i] = ch >= 32 && ch < 127 ? (char)ch : '.';
     }
+    out[i] = 0;
 }
 static xxfv_status fill_dynamic(xxfv_document *d, elf_state *s, const xxfv_node *n, xxfv_content *c)
 {
     static const char *const titles[] = {"#", "d_tag", "d_value", "Type", "String"};
-    uint64_t i, stride = s->elf->elf_class == 2 ? 16 : 8, count;
-    unsigned width = s->elf->elf_class == 2 ? 8 : 4; int be = s->elf->data_encoding == 2;
-    xxfv_range str = linked_strings(d,s,n);
+    xx_pd_struct pd; xx_elf_dynamic_state *cursor;
+    const xx_elf_dynamic_record *r;
+    uint64_t i = 0, stride = s->elf->elf_class == 2 ? 16 : 8;
+    pd = xx_pd_init();
     if (!xxfv_content_columns(c,XXFV_VIEW_TABLE,5,titles)) return XXFV_NO_MEMORY;
-    if (n->range.offset < 0 || n->range.size < 0) return XXFV_OK;
     if (!(n->index & ELF_PROGRAM)) {
         const xx_elf_section_header *h = xx_elf_get_section_header(s->elf,n->index);
-        if (h && h->entry_size) { if (h->entry_size < stride) { xxfv_content_set_note(c,"Invalid dynamic entry stride"); return XXFV_OK; } stride = h->entry_size; }
+        if (h && h->entry_size) stride = h->entry_size;
     }
-    count = (uint64_t)n->range.size/stride;
-    for (i = 0; i < count && i < ELF_LIMIT; ++i) {
-        unsigned char b[16]; char idx[32], tagstr[32], value[32], text[1024];
-        uint64_t tag, val; const char *cells[5];
-        if (!xxfv_read(d,n->range.offset+(int64_t)(i*stride),b,width*2)) break;
-        tag = number(b,width,be); val = number(b+width,width,be);
-        if (n->tag == E_LIBRARIES && tag != 1) { if (!tag) break; continue; }
-        if (n->tag == E_RUNPATH && tag != 29) { if (!tag) break; continue; }
-        if (n->tag == E_RPATH && tag != 15) { if (!tag) break; continue; }
-        snprintf(idx,sizeof(idx),"%llu",(unsigned long long)i); hexnum(tagstr,tag); hexnum(value,val); text[0] = 0;
-        if (tag == 1 || tag == 14 || tag == 15 || tag == 29) table_string(d,str,val,text,sizeof(text));
-        cells[0] = idx; cells[1] = tagstr; cells[2] = value; cells[3] = dynamic_name(tag); cells[4] = text;
-        if (xxfv_content_row(c,cells,bytes_range(d,(uint64_t)n->range.offset+i*stride,width*2,XXFV_NO_ADDRESS)) == SIZE_MAX) return XXFV_NO_MEMORY;
-        if (!tag) break;
+    cursor = xx_elf_create_dynamic_reading(s->elf,n->index,&pd);
+    while (i < ELF_LIMIT && (r = xx_elf_get_current_dynamic(s->elf,cursor)) != NULL) {
+        char idx[32], tag[32], value[32], text[1024]; const char *cells[5];
+        ++i;
+        if ((n->tag != E_LIBRARIES || r->tag == 1) && (n->tag != E_RUNPATH || r->tag == 29) && (n->tag != E_RPATH || r->tag == 15)) {
+            snprintf(idx,sizeof(idx),"%llu",(unsigned long long)r->index); hexnum(tag,r->tag); hexnum(value,r->value);
+            printable_preview(r->string,text,sizeof(text));
+            cells[0] = idx; cells[1] = tag; cells[2] = value; cells[3] = r->tag_name; cells[4] = text;
+            if (xxfv_content_row(c,cells,bytes_range(d,r->record_offset,r->record_size,XXFV_NO_ADDRESS)) == SIZE_MAX) {
+                xx_elf_free_dynamic_reading(s->elf,cursor); return XXFV_NO_MEMORY;
+            }
+        }
+        if (!xx_elf_dynamic_move_to_next(s->elf,cursor,&pd)) break;
     }
-    /* A DT_NULL terminator ends the logical array before physical padding. */
-    table_note(c,i >= ELF_LIMIT ? count : 0,(uint64_t)n->range.size%stride != 0,"dynamic");
+    if (pd.last_error == XXFC_ERR_OUT_OF_MEMORY) {
+        xx_elf_free_dynamic_reading(s->elf,cursor); return XXFV_NO_MEMORY;
+    }
+    if (pd.last_error) xxfv_content_set_note(c,"Malformed dynamic table");
+    else table_note(c,xx_elf_get_current_dynamic(s->elf,cursor) != NULL && n->range.size > 0 ? (uint64_t)n->range.size/stride : 0,n->range.size > 0 && (uint64_t)n->range.size%stride != 0,"dynamic");
+    xx_elf_free_dynamic_reading(s->elf,cursor);
     return XXFV_OK;
 }
 static xxfv_status fill_symbols(xxfv_document *d, elf_state *s, const xxfv_node *n, xxfv_content *c)
@@ -556,90 +539,95 @@ static xxfv_status fill_symbols(xxfv_document *d, elf_state *s, const xxfv_node 
     static const char *const binds[] = {"LOCAL","GLOBAL","WEAK"};
     static const char *const types[] = {"NOTYPE","OBJECT","FUNC","SECTION","FILE","COMMON","TLS"};
     const xx_elf_section_header *h = xx_elf_get_section_header(s->elf,n->index);
-    const xx_elf_section_header *extended = NULL;
-    uint64_t stride = h->entry_size, minimum = s->elf->elf_class == 2 ? 24 : 16, i, count;
-    xxfv_range str = linked_strings(d,s,n); int be = s->elf->data_encoding == 2;
+    xx_pd_struct pd; xx_elf_symbol_details_state *cursor; const xx_elf_symbol_details *r;
+    uint64_t i = 0;
+    pd = xx_pd_init();
     if (!xxfv_content_columns(c,XXFV_VIEW_TABLE,9,titles)) return XXFV_NO_MEMORY;
-    if (stride < minimum) { xxfv_content_set_note(c,"Invalid symbol entry stride"); return XXFV_OK; }
-    if (n->index < s->displayed_sections && s->extended_indices[n->index] != UINT64_MAX)
-        extended = xx_elf_get_section_header(s->elf,s->extended_indices[n->index]);
-    count = h->size/stride;
-    for (i = 0; i < count && i < ELF_LIMIT; ++i) {
-        unsigned char b[24]; char buf[9][32], name[1024]; const char *cells[9];
-        uint64_t ni, value, size, shndx; unsigned info, other, j;
-        if (!xxfv_read(d,(int64_t)(h->offset+i*stride),b,(size_t)minimum)) break;
-        ni = number(b,4,be);
-        if (s->elf->elf_class == 2) { info = b[4]; other = b[5]; shndx = number(b+6,2,be); value = number(b+8,8,be); size = number(b+16,8,be); }
-        else { value = number(b+4,4,be); size = number(b+8,4,be); info = b[12]; other = b[13]; shndx = number(b+14,2,be); }
+    cursor = xx_elf_create_symbol_details_reading(s->elf,n->index,&pd);
+    while (i < ELF_LIMIT && (r = xx_elf_get_current_symbol_details(s->elf,cursor)) != NULL) {
+        char buf[9][32], name[1024]; const char *cells[9]; unsigned j;
         for (j = 0; j < 9; ++j) { cells[j] = buf[j]; buf[j][0] = 0; }
-        snprintf(buf[0],32,"%llu",(unsigned long long)i); hexnum(buf[1],ni);
-        table_string(d,str,ni,name,sizeof(name)); cells[2] = name; hexnum(buf[3],value); hexnum(buf[4],size);
-        hexnum(buf[5],info >> 4); if ((info >> 4) < 3) cells[5] = binds[info >> 4];
-        hexnum(buf[6],info & 15); if ((info & 15) < 7) cells[6] = types[info & 15];
-        hexnum(buf[7],other & 3); hexnum(buf[8],shndx);
-        if (shndx == 0xffff) {
-            unsigned char x[4]; uint64_t xstride = extended && extended->entry_size ? extended->entry_size : 4;
-            if (extended && xstride >= 4 && i < extended->size/xstride &&
-                xxfv_read(d,(int64_t)(extended->offset+i*xstride),x,4))
-                snprintf(buf[8],32,"XINDEX -> 0x%llX",(unsigned long long)number(x,4,be));
-            else snprintf(buf[8],32,"XINDEX (unresolved)");
+        snprintf(buf[0],32,"%llu",(unsigned long long)r->index); hexnum(buf[1],r->name_offset);
+        printable_preview(r->name,name,sizeof(name)); cells[2] = name; hexnum(buf[3],r->value); hexnum(buf[4],r->size);
+        hexnum(buf[5],r->binding); if (r->binding < 3) cells[5] = binds[r->binding];
+        hexnum(buf[6],r->type); if (r->type < 7) cells[6] = types[r->type];
+        hexnum(buf[7],r->visibility); hexnum(buf[8],r->section_index);
+        if (r->raw_section_index == 0xffff) snprintf(buf[8],32,"XINDEX -> 0x%llX",(unsigned long long)r->section_index);
+        if (xxfv_content_row(c,cells,bytes_range(d,r->record_offset,r->record_size,XXFV_NO_ADDRESS)) == SIZE_MAX) {
+            xx_elf_free_symbol_details_reading(s->elf,cursor); return XXFV_NO_MEMORY;
         }
-        if (xxfv_content_row(c,cells,bytes_range(d,h->offset+i*stride,minimum,XXFV_NO_ADDRESS)) == SIZE_MAX) return XXFV_NO_MEMORY;
+        ++i;
+        if (!xx_elf_symbol_details_move_to_next(s->elf,cursor,&pd)) break;
     }
-    table_note(c,count,h->size%stride != 0,"symbol");
+    if (pd.last_error == XXFC_ERR_OUT_OF_MEMORY) {
+        xx_elf_free_symbol_details_reading(s->elf,cursor); return XXFV_NO_MEMORY;
+    }
+    if (pd.last_error) xxfv_content_set_note(c,"Malformed symbol table");
+    else if (h && h->entry_size) table_note(c,h->size/h->entry_size,h->size%h->entry_size != 0,"symbol");
+    xx_elf_free_symbol_details_reading(s->elf,cursor);
     return XXFV_OK;
 }
 static xxfv_status fill_relocations(xxfv_document *d, elf_state *s, const xxfv_node *n, xxfv_content *c)
 {
-    static const char *const titles[] = {"#", "r_offset / raw word", "r_info", "r_sym", "r_type", "r_addend / interpretation"};
-    const xx_elf_section_header *h = xx_elf_get_section_header(s->elf,n->index);
-    unsigned width = s->elf->elf_class == 2 ? 8 : 4, be = s->elf->data_encoding == 2;
-    uint64_t minimum = width*(n->tag == E_RELA ? 3u : n->tag == E_REL ? 2u : 1u), stride = h->entry_size, count, i;
-    if (!xxfv_content_columns(c,XXFV_VIEW_TABLE,6,titles)) return XXFV_NO_MEMORY;
-    if (!stride) stride = minimum;
-    if (stride < minimum) { xxfv_content_set_note(c,"Invalid relocation entry stride"); return XXFV_OK; }
-    count = h->size/stride;
-    for (i = 0; i < count && i < ELF_LIMIT; ++i) {
-        unsigned char b[24]; char buf[6][64]; const char *cells[6]; unsigned j;
-        uint64_t off, info = 0, sym, type;
-        if (!xxfv_read(d,(int64_t)(h->offset+i*stride),b,(size_t)minimum)) break;
-        for (j = 0; j < 6; ++j) { cells[j] = buf[j]; buf[j][0] = 0; }
-        off = number(b,width,(int)be); snprintf(buf[0],64,"%llu",(unsigned long long)i); hexnum(buf[1],off);
-        if (n->tag == E_RELR) snprintf(buf[5],64,"%s",off & 1 ? "bitmap (not expanded)" : "address");
+    static const char *const titles[] = {"#", "r_offset / raw word", "r_info", "r_sym", "r_type", "r_addend / interpretation", "Type name", "Symbol", "Target section"};
+    xx_pd_struct pd; xx_elf_relocation_state *cursor; const xx_elf_relocation_record *r;
+    uint64_t i = 0;
+    pd = xx_pd_init();
+    if (!xxfv_content_columns(c,XXFV_VIEW_TABLE,9,titles)) return XXFV_NO_MEMORY;
+    cursor = xx_elf_create_relocations_reading(s->elf,n->index,&pd);
+    while (i < ELF_LIMIT && (r = xx_elf_get_current_relocation(s->elf,cursor)) != NULL) {
+        char buf[9][64], name[1024]; const char *cells[9]; unsigned j;
+        for (j = 0; j < 9; ++j) { cells[j] = buf[j]; buf[j][0] = 0; }
+        snprintf(buf[0],64,"%llu",(unsigned long long)r->index); hexnum(buf[1],r->offset);
+        if (r->kind == XX_ELF_SECTION_RELR) snprintf(buf[5],64,"%s",r->from_bitmap ? "bitmap address" : "address");
         else {
-            info = number(b+width,width,(int)be);
-            sym = width == 8 ? info >> 32 : info >> 8; type = width == 8 ? info & UINT32_MAX : info & 255;
-            if (width == 8 && s->elf->machine == 8) { sym = number(b+width,4,(int)be); type = b[width+7]; }
-            hexnum(buf[2],info); hexnum(buf[3],sym); hexnum(buf[4],type);
-            if (n->tag == E_RELA) {
-                uint64_t raw = number(b+2*width,width,(int)be);
-                int64_t signed_value = width == 4 ? (int64_t)(int32_t)(uint32_t)raw : (raw <= INT64_MAX ? (int64_t)raw : -1-(int64_t)(UINT64_MAX-raw));
-                snprintf(buf[5],64,"%lld",(long long)signed_value);
-            }
+            hexnum(buf[2],r->info); hexnum(buf[3],r->symbol_index); hexnum(buf[4],r->type);
+            if (r->has_addend) snprintf(buf[5],64,"%lld",(long long)r->addend);
         }
-        if (xxfv_content_row(c,cells,bytes_range(d,h->offset+i*stride,minimum,XXFV_NO_ADDRESS)) == SIZE_MAX) return XXFV_NO_MEMORY;
+        cells[6] = r->type_name; printable_preview(r->symbol_name,name,sizeof(name)); cells[7] = name;
+        if (r->target_section != UINT64_MAX) hexnum(buf[8],r->target_section);
+        if (xxfv_content_row(c,cells,bytes_range(d,r->record_offset,r->record_size,XXFV_NO_ADDRESS)) == SIZE_MAX) {
+            xx_elf_free_relocations_reading(s->elf,cursor); return XXFV_NO_MEMORY;
+        }
+        ++i;
+        if (!xx_elf_relocation_move_to_next(s->elf,cursor,&pd)) break;
     }
-    table_note(c,count,h->size%stride != 0,"relocation");
-    if (s->elf->type == XX_ELF_TYPE_REL && count <= ELF_LIMIT) xxfv_content_set_note(c,"ET_REL: r_offset is relative to the target section; row ranges identify relocation records");
+    if (pd.last_error == XXFC_ERR_OUT_OF_MEMORY) {
+        xx_elf_free_relocations_reading(s->elf,cursor); return XXFV_NO_MEMORY;
+    }
+    if (pd.last_error) xxfv_content_set_note(c,"Malformed relocation table");
+    else if (xx_elf_get_current_relocation(s->elf,cursor) != NULL) xxfv_content_set_note(c,"first 20000 relocations; remaining records omitted");
+    else if (s->elf->type == XX_ELF_TYPE_REL) xxfv_content_set_note(c,"ET_REL: r_offset is relative to the target section; row ranges identify relocation records");
+    xx_elf_free_relocations_reading(s->elf,cursor);
     return XXFV_OK;
 }
 static xxfv_status fill_notes(xxfv_document *d, elf_state *s, const xxfv_node *n, xxfv_content *c)
 {
     static const char *const titles[] = {"#", "Type", "Name", "Descriptor offset", "Descriptor size"};
-    uint64_t pos = 0, i = 0, total = n->range.size >= 0 ? (uint64_t)n->range.size : 0;
+    xx_elf_note_options o = note_options(n);
+    xx_pd_struct pd = xx_pd_init();
+    xx_elf_note_cursor *cursor;
+    const xx_elf_note *r; uint64_t i = 0;
     if (!xxfv_content_columns(c,XXFV_VIEW_TABLE,5,titles)) return XXFV_NO_MEMORY;
-    while (total-pos >= 12 && i < ELF_LIMIT) {
-        elf_note note;
+    cursor = xx_elf_note_cursor_create(s->elf,&o,&pd);
+    while (i < ELF_LIMIT && (r = xx_elf_note_cursor_current(cursor)) != NULL) {
         char idx[32], type[32], name[1024], offset[32], ds[32]; const char *cells[5];
-        if (!read_note(d,s,n,pos,&note)) { xxfv_content_set_note(c,"Truncated note name, descriptor or padding"); return XXFV_OK; }
-        string_at(d,(uint64_t)n->range.offset+pos+12,note.name_size,name,sizeof(name));
-        snprintf(idx,32,"%llu",(unsigned long long)i); hexnum(type,note.type);
-        hexnum(offset,(uint64_t)n->range.offset+note.descriptor); hexnum(ds,note.descriptor_size);
+        string_at(d,r->name_offset,r->name_size,name,sizeof(name));
+        snprintf(idx,32,"%llu",(unsigned long long)i); hexnum(type,r->type);
+        hexnum(offset,r->descriptor_offset); hexnum(ds,r->descriptor_size);
         cells[0] = idx; cells[1] = type; cells[2] = name; cells[3] = offset; cells[4] = ds;
-        if (xxfv_content_row(c,cells,bytes_range(d,(uint64_t)n->range.offset+pos,note.size,XXFV_NO_ADDRESS)) == SIZE_MAX) return XXFV_NO_MEMORY;
-        pos += note.size; ++i;
+        if (xxfv_content_row(c,cells,bytes_range(d,r->offset,r->size,XXFV_NO_ADDRESS)) == SIZE_MAX) {
+            xx_elf_note_cursor_free(cursor); return XXFV_NO_MEMORY;
+        }
+        ++i;
+        if (!xx_elf_note_cursor_move_next(cursor,&pd)) break;
     }
-    if (pos < total) xxfv_content_set_note(c,i == ELF_LIMIT ? "first 20000 notes; remaining bytes omitted" : "Incomplete trailing note header");
+    if (pd.last_error == XXFC_ERR_OUT_OF_MEMORY) {
+        xx_elf_note_cursor_free(cursor); return XXFV_NO_MEMORY;
+    }
+    if (!xx_elf_note_cursor_valid(cursor)) xxfv_content_set_note(c,"Truncated note name, descriptor or padding");
+    else if (xx_elf_note_cursor_current(cursor) != NULL) xxfv_content_set_note(c,"first 20000 notes; remaining bytes omitted");
+    xx_elf_note_cursor_free(cursor);
     return XXFV_OK;
 }
 static xxfv_status fill_strings(xxfv_document *d, const xxfv_node *n, xxfv_content *c)
@@ -898,13 +886,25 @@ static xxfv_status fill(xxfv_document *d, void *opaque, size_t id, xxfv_content 
         case E_INTERP: {
             char text[1024];
             if (n->range.offset < 0) return XXFV_OK;
-            string_at(d,(uint64_t)n->range.offset,(uint64_t)n->range.size,text,sizeof(text));
+            if (n->index & ELF_PROGRAM) {
+                uint64_t selected = n->index & ~ELF_PROGRAM, first;
+                for (first = 0; first < selected; ++first) {
+                    const xx_elf_program_header *header = xx_elf_get_program_header(s->elf,first);
+                    if (header && header->type == XX_ELF_PROGRAM_INTERP) break;
+                }
+                /* The native getter selects the first PT_INTERP. Preserve each
+                 * later malformed duplicate's own bounded payload preview. */
+                if (first == selected) {
+                    if (!xx_elf_get_interpreter(s->elf,text,sizeof(text),NULL,NULL)) text[0] = 0;
+                } else string_at(d,(uint64_t)n->range.offset,(uint64_t)n->range.size,text,sizeof(text));
+            } else string_at(d,(uint64_t)n->range.offset,(uint64_t)n->range.size,text,sizeof(text));
+            { char preview[1024]; printable_preview(text,preview,sizeof(preview)); memcpy(text,preview,strlen(preview)+1); }
             xxfv_content_set_text(c,text);
             xxfv_content_set_note(c,"Bounded preview (1023 bytes); use Data for all bytes"); return c->failed ? XXFV_NO_MEMORY : XXFV_OK;
         }
         case E_STRINGS: return fill_strings(d,n,c);
         case E_SYMBOLS: return fill_symbols(d,s,n,c);
-        case E_REL: case E_RELA: case E_RELR: return fill_relocations(d,s,n,c);
+        case E_REL: case E_RELA: case E_RELR: case E_DYNAMIC_RELOC: return fill_relocations(d,s,n,c);
         case E_DYNAMIC: case E_LIBRARIES: case E_RUNPATH: case E_RPATH: return fill_dynamic(d,s,n,c);
         case E_NOTES: return fill_notes(d,s,n,c);
         case E_WORDS: return fill_words(d,s,n,c);
