@@ -5,7 +5,19 @@
  *   --info              the Overview page (default)
  *   --list              every page path (lazy pages expanded)
  *   --show PATH         one page: a table, text, hex or disassembly
+ *   --all               every page in --list order (--json: one --show object
+ *                       per line)
+ *   --all-rows          no row cap (tables over 2000 rows, hex pages over 4 KiB)
+ *   --plain             space-aligned columns instead of Markdown tables
  *   --json              JSON output for --info, --list, --show, --hex, --disasm
+ *
+ * Pages print as Markdown tables like the CXDataStructs console: a
+ * "### PATH (view; offset; size; address)" heading, a header row, a
+ * |---|---:| row (numeric columns right-aligned), one row per item with '|'
+ * escaped as \|, then "Rows: N". Text pages print fenced, hex pages as an
+ * Offset/Hex/Text table, disassembly as an Address/Offset/Bytes/Instruction
+ * table; a capped table ends with "... N more rows (use --show PATH
+ * --all-rows)".
  *   --hex OFFSET[:SIZE] hex dump of file bytes (SIZE default 256)
  *   --disasm ADDRESS[:SIZE]  disassembly at a virtual address ("entry" = the
  *                       entry point; SIZE in bytes, default 64)

@@ -21,11 +21,24 @@
 
 #define SHOW_HEX_LIMIT 65536
 #define SHOW_DISASM_LIMIT 2000
+/* Markdown output: rows of a table before "... N more rows", the bytes a hex
+ * page shows, and the instruction cap of --all-rows. */
+#define TABLE_ROW_LIMIT 2000
+#define TABLE_HEX_LIMIT 4096
+#define ALL_ROWS_DISASM_LIMIT 100000
+
+typedef enum output_style { STYLE_TABLE = 0, STYLE_PLAIN } output_style;
 
 typedef struct options {
     const char *input, *show, *hex, *disasm, *mode, *extract, *output;
-    int info, list, json;
+    int info, list, json, all, all_rows, plain;
 } options;
+
+/* How --info / --show / --all print a page. */
+typedef struct page_style {
+    output_style style;
+    int all_rows;
+} page_style;
 
 /* ----------------------------------------------------------- argument use */
 
@@ -89,6 +102,9 @@ static void usage(const xxfv_app *app, FILE *out)
             "  --info                 the Overview page (default)\n"
             "  --list                 every page path\n"
             "  --show PATH            one page (PATH from --list, or #ID)\n"
+            "  --all                  every page in tree order (with --json: one --show object per line)\n"
+            "  --all-rows             no row cap: long tables, hex pages and disassembly in full\n"
+            "  --plain                space-aligned columns instead of Markdown tables\n"
             "  --json                 JSON output\n"
             "  --hex OFFSET[:SIZE]    hex dump of file bytes (SIZE default 256)\n"
             "  --disasm ADDRESS[:SIZE]  disassembly at a virtual address or 'entry' (SIZE default 64)\n"
@@ -102,7 +118,10 @@ static void usage(const xxfv_app *app, FILE *out)
             "\n"
             "  --extract PATH -o FILE write the bytes of a page to FILE\n"
             "  --help, --version\n"
+            "Pages print as Markdown tables (a heading line, the table, a 'Rows: N' line); tables\n"
+            "longer than %d rows end with '... N more rows' unless --all-rows is given.\n"
             "Exit codes: 0 ok, 1 not a %s file or a page could not be read, 2 usage, 3 input or path not found.\n",
+            TABLE_ROW_LIMIT,
             app->primary ? app->primary : "supported");
 }
 
@@ -183,7 +202,11 @@ static xxfv_status hex_json(xxfv_document *document, int64_t offset, int64_t siz
     xxfv_text_printf(out, "{\"offset\":%lld,\"size\":%lld,\"hex\":\"", (long long)offset, (long long)size);
     while (done < size) {
         size_t n = (size_t)(size - done < (int64_t)sizeof(buffer) ? size - done : (int64_t)sizeof(buffer)), i;
-        if (!xxfv_read(document, offset + done, buffer, n)) return XXFV_INPUT_ERROR;
+        if (!xxfv_read(document, offset + done, buffer, n)) {
+            /* a range past the end of a damaged file: keep the JSON valid */
+            xxfv_text_puts(out, "\"}");
+            return XXFV_INPUT_ERROR;
+        }
         for (i = 0; i < n; ++i) xxfv_text_printf(out, "%02x", buffer[i]);
         done += (int64_t)n;
     }
@@ -191,9 +214,242 @@ static xxfv_status hex_json(xxfv_document *document, int64_t offset, int64_t siz
     return XXFV_OK;
 }
 
+/* -------------------------------------------------------------- markdown */
+
+/* Length of a valid UTF-8 sequence at p (0 when invalid). */
+static size_t md_utf8_length(const unsigned char *p)
+{
+    if (p[0] < 0x80) return 1;
+    if (p[0] >= 0xC2 && p[0] <= 0xDF) return (p[1] & 0xC0) == 0x80 ? 2 : 0;
+    if (p[0] >= 0xE0 && p[0] <= 0xEF) {
+        if ((p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80) return 0;
+        if ((p[0] == 0xE0 && p[1] < 0xA0) || (p[0] == 0xED && p[1] > 0x9F)) return 0;
+        return 3;
+    }
+    if (p[0] >= 0xF0 && p[0] <= 0xF4) {
+        if ((p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80 || (p[3] & 0xC0) != 0x80) return 0;
+        if ((p[0] == 0xF0 && p[1] < 0x90) || (p[0] == 0xF4 && p[1] > 0x8F)) return 0;
+        return 4;
+    }
+    return 0;
+}
+
+/* One Markdown table cell: '|' as "\|", '\' as "\\", line breaks and tabs
+ * as \n \r \t, other control characters and bytes that are not UTF-8 as
+ * \xNN, so every row stays one valid UTF-8 line (the CXDataStructs
+ * console's escaping). */
+static void md_cell(xxfv_text *out, const char *text)
+{
+    const unsigned char *p = (const unsigned char *)(text ? text : ""), *run = p;
+    while (*p) {
+        unsigned char c = *p;
+        char escape[8];
+        size_t length = md_utf8_length(p);
+        if (length && c != '|' && c != '\\' && c >= 0x20 && c != 0x7F) {
+            p += length;
+            continue;
+        }
+        xxfv_text_append(out, (const char *)run, (size_t)(p - run));
+        if (c == '|') xxfv_text_puts(out, "\\|");
+        else if (c == '\\') xxfv_text_puts(out, "\\\\");
+        else if (c == '\n') xxfv_text_puts(out, "\\n");
+        else if (c == '\r') xxfv_text_puts(out, "\\r");
+        else if (c == '\t') xxfv_text_puts(out, "\\t");
+        else {
+            snprintf(escape, sizeof(escape), "\\x%02X", (unsigned)c);
+            xxfv_text_puts(out, escape);
+        }
+        run = ++p;
+    }
+    xxfv_text_append(out, (const char *)run, (size_t)(p - run));
+}
+
+/* A decimal (optionally signed, optionally with a fraction) or 0x-hex number. */
+static int md_is_number(const char *p)
+{
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+        p += 2;
+        if (!*p) return 0;
+        for (; *p; ++p)
+            if (!((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') || (*p >= 'A' && *p <= 'F'))) return 0;
+        return 1;
+    }
+    if (*p == '-') ++p;
+    if (*p < '0' || *p > '9') return 0;
+    while (*p >= '0' && *p <= '9') ++p;
+    if (*p == '.') {
+        ++p;
+        if (*p < '0' || *p > '9') return 0;
+        while (*p >= '0' && *p <= '9') ++p;
+    }
+    return !*p;
+}
+
+/* Right-aligned when every non-empty cell is a number. Field/Value/Comment
+ * pages keep their values left-aligned; structure pages align the relative
+ * offset, file offset and size columns, as CXDataStructs does. */
+static int md_numeric_column(const xxfv_content *content, size_t column)
+{
+    size_t row;
+    int any = 0;
+    if (content->view == XXFV_VIEW_FIELDS) return 0;
+    if (content->view == XXFV_VIEW_STRUCT && (column < 2 || column > 4)) return 0;
+    for (row = 0; row < content->rows; ++row) {
+        const char *cell = xxfv_content_cell(content, row, column);
+        if (!cell[0]) continue;
+        if (!md_is_number(cell)) return 0;
+        any = 1;
+    }
+    return any;
+}
+
+/* "### PATH (view; offset 0x..; size 0x..; address 0x..)": the range of the
+ * content, else the page's range in the tree. */
+static void md_heading(xxfv_text *out, const char *path, xxfv_view view, const xxfv_range *range)
+{
+    xxfv_text_printf(out, "### %s (%s", path, xxfv_view_name(view));
+    if (range->offset >= 0) xxfv_text_printf(out, "; offset 0x%llX", (unsigned long long)range->offset);
+    if (range->offset >= 0 && range->size > 0) xxfv_text_printf(out, "; size 0x%llX", (unsigned long long)range->size);
+    if (range->address != XXFV_NO_ADDRESS) xxfv_text_printf(out, "; address 0x%llX", (unsigned long long)range->address);
+    xxfv_text_puts(out, ")\n");
+}
+
+static void md_more(xxfv_text *out, const char *what, size_t more, const char *path)
+{
+    xxfv_text_printf(out, "... %zu more %s (use --show \"%s\" --all-rows)\n", more, what, path);
+}
+
+/* The header row, the |---|---:| row, the rows (capped unless all_rows), then
+ * "... N more rows" when capped and "Rows: N" (all rows of the page). */
+static void md_table(xxfv_text *out, const xxfv_content *content, const char *path, int all_rows)
+{
+    size_t row, column, shown = content->rows;
+    if (!all_rows && shown > TABLE_ROW_LIMIT) shown = TABLE_ROW_LIMIT;
+    if (!content->columns) {
+        xxfv_text_puts(out, "No rows.\nRows: 0\n");
+        return;
+    }
+    xxfv_text_puts(out, "|");
+    for (column = 0; column < content->columns; ++column) {
+        xxfv_text_puts(out, " ");
+        md_cell(out, content->titles[column]);
+        xxfv_text_puts(out, " |");
+    }
+    xxfv_text_puts(out, "\n|");
+    for (column = 0; column < content->columns; ++column) xxfv_text_puts(out, md_numeric_column(content, column) ? "---:|" : "---|");
+    xxfv_text_puts(out, "\n");
+    for (row = 0; row < shown; ++row) {
+        xxfv_text_puts(out, "|");
+        for (column = 0; column < content->columns; ++column) {
+            xxfv_text_puts(out, " ");
+            md_cell(out, xxfv_content_cell(content, row, column));
+            xxfv_text_puts(out, " |");
+        }
+        xxfv_text_puts(out, "\n");
+        if (out->size > (1u << 20)) {
+            write_text(out);
+            out->size = 0;
+            if (out->data) out->data[0] = 0;
+        }
+    }
+    if (shown < content->rows) md_more(out, "rows", content->rows - shown, path);
+    if (!content->rows) xxfv_text_puts(out, "No rows.\n");
+    if (shown < content->rows) xxfv_text_printf(out, "Rows: %zu (%zu shown)\n", content->rows, shown);
+    else xxfv_text_printf(out, "Rows: %zu\n", content->rows);
+}
+
+/* A hex page: | Offset | Hex | Text |, 16 bytes a row, capped. */
+static xxfv_status md_hex(xxfv_document *document, const xxfv_range *range, int all_rows, xxfv_text *out)
+{
+    int64_t size = range->size, limit = all_rows ? SHOW_HEX_LIMIT : TABLE_HEX_LIMIT, shown, position, rows = 0;
+    int64_t file_size = xxfv_document_size(document);
+    int digits;
+    if (range->offset < 0 || range->offset >= file_size || size <= 0) {
+        xxfv_text_puts(out, "No bytes in the file.\n");
+        return XXFV_OK;
+    }
+    if (size > file_size - range->offset) size = file_size - range->offset;
+    shown = size > limit ? limit : size;
+    digits = range->offset + size > 0xFFFFFFFFll ? 16 : 8;
+    xxfv_text_puts(out, "| Offset | Hex | Text |\n|---:|---|---|\n");
+    for (position = 0; position < shown; position += 16) {
+        unsigned char bytes[16];
+        char text[17];
+        size_t n = (size_t)(shown - position < 16 ? shown - position : 16), i;
+        if (!xxfv_read(document, range->offset + position, bytes, n)) {
+            xxfv_text_printf(out, "Rows: %lld\nBytes at 0x%llX cannot be read.\n", (long long)rows, (unsigned long long)(range->offset + position));
+            return XXFV_INPUT_ERROR;
+        }
+        xxfv_text_printf(out, "| 0x%0*llX |", digits, (unsigned long long)(range->offset + position));
+        for (i = 0; i < n; ++i) xxfv_text_printf(out, " %02X", bytes[i]);
+        xxfv_text_puts(out, " | ");
+        for (i = 0; i < n; ++i) text[i] = bytes[i] >= 0x20 && bytes[i] < 0x7F ? (char)bytes[i] : '.';
+        text[n] = 0;
+        md_cell(out, text);
+        xxfv_text_puts(out, " |\n");
+        ++rows;
+    }
+    xxfv_text_printf(out, "Rows: %lld\n", (long long)rows);
+    if (shown < size)
+        xxfv_text_printf(out, "Bytes: %lld of %lld shown; the rest: --hex 0x%llX:0x%llX\n", (long long)shown, (long long)size,
+                         (unsigned long long)(range->offset + shown), (unsigned long long)(size - shown));
+    else xxfv_text_printf(out, "Bytes: %lld\n", (long long)size);
+    return out->failed ? XXFV_NO_MEMORY : XXFV_OK;
+}
+
+/* A disassembly page: | Address | Offset | Bytes | Instruction |. */
+static xxfv_status md_disasm(xxfv_document *document, size_t mode, const xxfv_range *range, const char *path, int all_rows, xxfv_text *out)
+{
+    xxfv_instruction *list = NULL;
+    size_t count = 0, i, limit = all_rows ? ALL_ROWS_DISASM_LIMIT : SHOW_DISASM_LIMIT;
+    xxfv_status status;
+    if (!xxfv_range_has_bytes(range)) {
+        xxfv_text_puts(out, "No bytes in the file to disassemble.\n");
+        return XXFV_OK;
+    }
+    status = xxfv_disassemble(document, mode, range->offset, range->size, limit, &list, &count);
+    if (status != XXFV_OK) {
+        xxfv_text_printf(out, "No instructions: %s (mode %s).\n", xxfv_status_name(status), mode < xxfv_disasm_mode_count() ? xxfv_disasm_mode_name(mode) : "none");
+        return status;
+    }
+    xxfv_text_puts(out, "| Address | Offset | Bytes | Instruction |\n|---:|---:|---|---|\n");
+    for (i = 0; i < count; ++i) {
+        xxfv_text_puts(out, "| ");
+        if (list[i].address != XXFV_NO_ADDRESS) xxfv_text_printf(out, "0x%llX", (unsigned long long)list[i].address);
+        xxfv_text_printf(out, " | 0x%llX | ", (unsigned long long)list[i].offset);
+        md_cell(out, list[i].bytes);
+        xxfv_text_puts(out, " | ");
+        md_cell(out, list[i].text);
+        xxfv_text_puts(out, " |\n");
+    }
+    if (!count) xxfv_text_puts(out, "No rows.\n");
+    if (count == limit && list[count - 1].offset + (int64_t)list[count - 1].size < range->offset + range->size) {
+        int64_t next = list[count - 1].offset + (int64_t)list[count - 1].size;
+        xxfv_text_printf(out, "... more instructions from offset 0x%llX (%lld bytes left; use --show \"%s\" --all-rows, or --disasm ADDRESS:SIZE)\n",
+                         (unsigned long long)next, (long long)(range->offset + range->size - next), path);
+    }
+    xxfv_text_printf(out, "Rows: %zu\n", count);
+    free(list);
+    return out->failed ? XXFV_NO_MEMORY : XXFV_OK;
+}
+
+/* A text page: the text in a fenced block (never empty). */
+static void md_text(xxfv_text *out, const char *text)
+{
+    const char *fence = text && strstr(text, "```") ? "~~~~" : "```";
+    if (!text || !text[0]) {
+        xxfv_text_puts(out, "(empty text)\n");
+        return;
+    }
+    xxfv_text_printf(out, "%stext\n", fence);
+    xxfv_text_puts(out, text);
+    if (out->size && out->data[out->size - 1] != '\n') xxfv_text_puts(out, "\n");
+    xxfv_text_printf(out, "%s\n", fence);
+}
+
 /* ----------------------------------------------------------------- pages */
 
-static int print_info(xxfv_document *document, const xxfv_app *app, int json)
+static int print_info(xxfv_document *document, const xxfv_app *app, int json, const page_style *style)
 {
     xxfv_content content;
     xxfv_text out;
@@ -223,6 +479,16 @@ static int print_info(xxfv_document *document, const xxfv_app *app, int json)
             xxfv_text_puts(&out, "}");
         }
         xxfv_text_puts(&out, "]}\n");
+    } else if (style->style == STYLE_TABLE) {
+        char *path = xxfv_node_path(document, overview);
+        const xxfv_node *node = xxfv_node_get(document, overview);
+        md_heading(&out, path ? path : "Overview", status == XXFV_OK ? content.view : XXFV_VIEW_FIELDS, status == XXFV_OK && content.range.offset >= 0 ? &content.range : &node->range);
+        if (status != XXFV_OK) xxfv_text_printf(&out, "Error: %s\n", xxfv_status_name(status));
+        else {
+            if (content.note && content.note[0]) xxfv_text_printf(&out, "Note: %s\n", content.note);
+            md_table(&out, &content, path ? path : "Overview", style->all_rows);
+        }
+        free(path);
     } else {
         for (row = 0; status == XXFV_OK && row < content.rows; ++row) {
             const char *comment = xxfv_content_cell(&content, row, 2);
@@ -282,21 +548,33 @@ static int print_list(xxfv_document *document, int json)
     return 0;
 }
 
-static int print_show(xxfv_document *document, const char *path, size_t mode, int json)
+/* One page to stdout. JSON and --plain print as they always did; the table
+ * style prints a heading line, then a table, text, hex dump or disassembly. */
+static int show_page(xxfv_document *document, size_t id, const char *path, size_t mode, int json, const page_style *style, int in_all)
 {
-    size_t id = xxfv_node_find(document, path), row, column;
+    size_t row, column;
     xxfv_content content;
     xxfv_text out;
     xxfv_status status;
     int result = 0;
-    if (id == XXFV_NO_NODE || id == XXFV_ROOT) {
-        fprintf(stderr, "error: no page %s (see --list)\n", path);
-        return EXIT_INPUT;
-    }
     status = xxfv_node_fill(document, id, &content);
     xxfv_text_init(&out);
     if (status != XXFV_OK) {
         fprintf(stderr, "error: %s: %s\n", path, xxfv_status_name(status));
+        if (json && in_all) {
+            /* --all --json: a page that cannot be read still has its line */
+            xxfv_text_puts(&out, "{\"path\":");
+            xxfv_text_json(&out, path);
+            xxfv_text_puts(&out, ",\"error\":");
+            xxfv_text_json(&out, xxfv_status_name(status));
+            xxfv_text_puts(&out, "}\n");
+        } else if (!json && style->style == STYLE_TABLE) {
+            const xxfv_node *node = xxfv_node_get(document, id);
+            md_heading(&out, path, node->view, &node->range);
+            xxfv_text_printf(&out, "Error: %s\n", xxfv_status_name(status));
+        }
+        write_text(&out);
+        xxfv_text_free(&out);
         xxfv_content_free(&content);
         return EXIT_PARTIAL;
     }
@@ -333,13 +611,26 @@ static int print_show(xxfv_document *document, const char *path, size_t mode, in
             xxfv_text_puts(&out, ",\"data\":");
             if (hex_json(document, content.range.offset, content.range.size > SHOW_HEX_LIMIT ? SHOW_HEX_LIMIT : content.range.size, &out) != XXFV_OK) result = EXIT_PARTIAL;
         } else if (content.view == XXFV_VIEW_DISASM && xxfv_range_has_bytes(&content.range)) {
+            xxfv_status disasm;
             xxfv_text_puts(&out, ",\"instructions\":");
-            if (disasm_text(document, mode, content.range.offset, content.range.size, SHOW_DISASM_LIMIT, 1, &out) != XXFV_OK) {
+            disasm = disasm_text(document, mode, content.range.offset, content.range.size, SHOW_DISASM_LIMIT, 1, &out);
+            if (disasm != XXFV_OK) {
                 xxfv_text_puts(&out, "[]");
-                result = EXIT_PARTIAL;
+                /* --all: an architecture without a disassembler is not an error */
+                if (!in_all || disasm != XXFV_UNSUPPORTED) result = EXIT_PARTIAL;
             }
         }
         xxfv_text_puts(&out, "}\n");
+    } else if (style->style == STYLE_TABLE) {
+        md_heading(&out, path, content.view, content.range.offset >= 0 ? &content.range : &xxfv_node_get(document, id)->range);
+        if (content.note && content.note[0]) xxfv_text_printf(&out, "Note: %s\n", content.note);
+        if (content.view == XXFV_VIEW_TEXT) md_text(&out, content.text);
+        else if (content.view == XXFV_VIEW_HEX) {
+            if (md_hex(document, &content.range, style->all_rows, &out) != XXFV_OK) result = EXIT_PARTIAL;
+        } else if (content.view == XXFV_VIEW_DISASM) {
+            xxfv_status disasm = md_disasm(document, mode, &content.range, path, style->all_rows, &out);
+            if (disasm != XXFV_OK && (!in_all || disasm != XXFV_UNSUPPORTED)) result = EXIT_PARTIAL;
+        } else md_table(&out, &content, path, style->all_rows);
     } else {
         if (content.note && content.note[0]) xxfv_text_printf(&out, "; %s\n", content.note);
         if (content.view == XXFV_VIEW_TEXT) {
@@ -351,8 +642,10 @@ static int print_show(xxfv_document *document, const char *path, size_t mode, in
                 if (xxfv_hex_dump(document, content.range.offset, content.range.size, SHOW_HEX_LIMIT, &out) != XXFV_OK) result = EXIT_PARTIAL;
             }
         } else if (content.view == XXFV_VIEW_DISASM) {
-            if (xxfv_range_has_bytes(&content.range) && disasm_text(document, mode, content.range.offset, content.range.size, SHOW_DISASM_LIMIT, 0, &out) != XXFV_OK)
-                result = EXIT_PARTIAL;
+            if (xxfv_range_has_bytes(&content.range)) {
+                xxfv_status disasm = disasm_text(document, mode, content.range.offset, content.range.size, SHOW_DISASM_LIMIT, 0, &out);
+                if (disasm != XXFV_OK && (!in_all || disasm != XXFV_UNSUPPORTED)) result = EXIT_PARTIAL;
+            }
         } else text_table(&out, &content);
     }
     if (out.failed) result = EXIT_PARTIAL;
@@ -360,6 +653,50 @@ static int print_show(xxfv_document *document, const char *path, size_t mode, in
     xxfv_text_free(&out);
     xxfv_content_free(&content);
     return result;
+}
+
+static int print_show(xxfv_document *document, const char *path, size_t mode, int json, const page_style *style)
+{
+    size_t id = xxfv_node_find(document, path);
+    char *full;
+    int result;
+    if (id == XXFV_NO_NODE || id == XXFV_ROOT) {
+        fprintf(stderr, "error: no page %s (see --list)\n", path);
+        return EXIT_INPUT;
+    }
+    /* JSON and --plain keep the old output; the heading uses the full path */
+    full = json || style->style == STYLE_PLAIN ? NULL : xxfv_node_path(document, id);
+    result = show_page(document, id, full ? full : path, mode, json, style, 0);
+    free(full);
+    return result;
+}
+
+/* Every page below id in tree order (the --list order). */
+static int print_all_node(xxfv_document *document, size_t id, size_t mode, int json, const page_style *style, size_t *printed)
+{
+    size_t i, count = xxfv_node_children(document, id);
+    int result = 0;
+    for (i = 0; i < count; ++i) {
+        size_t child = xxfv_node_child(document, id, i);
+        char *path = xxfv_node_path(document, child);
+        int r;
+        if (!json && *printed) fputs("\n", stdout);
+        if (!json && style->style == STYLE_PLAIN) printf("== %s ==\n", path ? path : "?");
+        r = show_page(document, child, path ? path : "?", mode, json, style, 1);
+        fflush(stdout);
+        ++*printed;
+        if (r > result) result = r;
+        free(path);
+        r = print_all_node(document, child, mode, json, style, printed);
+        if (r > result) result = r;
+    }
+    return result;
+}
+
+static int print_all(xxfv_document *document, size_t mode, int json, const page_style *style)
+{
+    size_t printed = 0;
+    return print_all_node(document, XXFV_ROOT, mode, json, style, &printed);
 }
 
 /* "A[:S]" with A a number (or "entry" when allowed). */
@@ -388,6 +725,7 @@ int xxfv_console_main(const xxfv_app *app, int argc, char **argv)
     xxfv_open_options open_options;
     char error[512];
     size_t mode;
+    page_style style;
     memset(&o, 0, sizeof(o));
 #ifdef _WIN32
     (void)_setmode(_fileno(stdout), _O_BINARY);
@@ -412,6 +750,9 @@ int xxfv_console_main(const xxfv_app *app, int argc, char **argv)
         } else if (!strcmp(a, "--info")) o.info = 1;
         else if (!strcmp(a, "--list")) o.list = 1;
         else if (!strcmp(a, "--json")) o.json = 1;
+        else if (!strcmp(a, "--all")) o.all = 1;
+        else if (!strcmp(a, "--all-rows")) o.all_rows = 1;
+        else if (!strcmp(a, "--plain")) o.plain = 1;
         else if (!strcmp(a, "--show")) NEXT(show);
         else if (!strcmp(a, "--hex")) NEXT(hex);
         else if (!strcmp(a, "--disasm")) NEXT(disasm);
@@ -441,7 +782,9 @@ int xxfv_console_main(const xxfv_app *app, int argc, char **argv)
         fprintf(stderr, "error: -o is used with --extract\n");
         return EXIT_USAGE;
     }
-    if (!o.info && !o.list && !o.show && !o.hex && !o.disasm && !o.extract) o.info = 1;
+    if (!o.info && !o.list && !o.show && !o.all && !o.hex && !o.disasm && !o.extract) o.info = 1;
+    style.style = o.plain ? STYLE_PLAIN : STYLE_TABLE;
+    style.all_rows = o.all_rows;
 
     memset(&open_options, 0, sizeof(open_options));
     open_options.primary = app->primary;
@@ -463,13 +806,17 @@ int xxfv_console_main(const xxfv_app *app, int argc, char **argv)
     }
     if (!xxfv_document_is_primary(document)) fprintf(stderr, "warning: %s\n", xxfv_document_primary_note(document));
 
-    if (o.info && !result) result = print_info(document, app, o.json);
+    if (o.info && !result) result = print_info(document, app, o.json, &style);
     if (o.list && result != EXIT_INPUT) {
         int r = print_list(document, o.json);
         if (r > result) result = r;
     }
     if (o.show && result != EXIT_INPUT) {
-        int r = print_show(document, o.show, mode, o.json);
+        int r = print_show(document, o.show, mode, o.json, &style);
+        if (r > result) result = r;
+    }
+    if (o.all && result != EXIT_INPUT) {
+        int r = print_all(document, mode, o.json, &style);
         if (r > result) result = r;
     }
     if (o.hex && result != EXIT_INPUT) {
